@@ -44,6 +44,10 @@ class FeatureAssociation {
   FeatureClouds CloudHandler(const SegmentationResult &msg, double ts) {
     FA_res.timestamp = ts;
     prepare(msg);
+    if (segmentedCloud->empty()) {
+      FA_res.segmentedCloud = *segmentedCloud;
+      return FA_res;
+    }
     calculateSmoothness();
     markOccludedPoints();
     FA_res.segmentedCloud = *segmentedCloud;
@@ -84,6 +88,27 @@ class FeatureAssociation {
   // recall plane
   int row_used_num{2}, col_used_num{2};
   const float max_valid_range = 100.;
+  static constexpr float kInvalidCurvature = 99.0f;
+
+  // Point intensity is reused as an internal feature-association label.
+  static constexpr float kPointLabelUnclassified = 0.0f;
+  static constexpr float kPointLabelOutlier = 1.0f;
+  static constexpr float kPointLabelRecalledByMapPlane = 2.0f;
+  static constexpr float kPointLabelRecalledByPcaEigenvalue0 = 4.0f;
+  static constexpr float kPointLabelRecalledByPcaEigenvalue2 = 6.0f;
+  static constexpr float kPointLabelNoiseA = -9.0f;
+  static constexpr float kPointLabelNoiseB = -10.0f;
+  static constexpr float kPointLabelNoiseBNeighbor = -11.0f;
+  static constexpr float kPointLabelDroppedScanEdge = -19.0f;
+
+  static constexpr int kNeighborStateEmpty = 0;
+  static constexpr int kNeighborStateValid = 1;
+  static constexpr int kNeighborStateNoiseA = -9;
+  static constexpr int kNeighborStateNoiseB = -10;
+  static constexpr int kNeighborStateNoiseBNeighbor = -11;
+  static constexpr int kNeighborStateRoiEdge = -15;
+  static constexpr int kNeighborStateInvalidLegacy = -20;
+  static constexpr int kNeighborStateDroppedScanEdge = -19;
 
  private:
    void loadParams(const HardWareParameter &HW_param,
@@ -94,7 +119,8 @@ class FeatureAssociation {
    }
   void initializationValue() {
     segmentedCloud.reset(new BasePC());
-    neighbor_picked_mat = cv::Mat(N_SCAN, Horizon_SCAN, CV_8SC1, cv::Scalar(0));
+    neighbor_picked_mat = cv::Mat(
+        N_SCAN, Horizon_SCAN, CV_8SC1, cv::Scalar(kNeighborStateEmpty));
 
     D_ROW = row_used_num * 2 + 1;
     D_COL = col_used_num * 2 + 1;
@@ -107,48 +133,91 @@ class FeatureAssociation {
   void prepare(const SegmentationResult &msg)
   {
     *segmentedCloud = msg.segmentedCloud;
-    cloudSize = segmentedCloud->points.size();
     segInfo = msg.segMsg;
     rangeMat = msg.rangeMat;
 
-    FA_res.outlierCloud.points.clear();
+    FA_res.outlierCloud.clear();
+    FA_res.validCloud.clear();
+    FA_res.semanticCloud.clear();
+
+    if (rangeMat.empty() || rangeMat.rows != N_SCAN || rangeMat.cols != Horizon_SCAN) {
+      std::cerr << "[ Feature association ] invalid rangeMat size: "
+                << rangeMat.rows << "x" << rangeMat.cols << ", expected "
+                << N_SCAN << "x" << Horizon_SCAN << std::endl;
+      segmentedCloud->clear();
+      segmentedCloud->width = 0;
+      segmentedCloud->height = 0;
+      cloudSize = 0;
+      return;
+    }
+
+    const size_t metadata_size = std::min(
+        segmentedCloud->points.size(),
+        std::min(segInfo.segmentedCloudRowInd.size(),
+                 std::min(segInfo.segmentedCloudColInd.size(),
+                          segInfo.segmentedCloudRange.size())));
+    if (metadata_size != segmentedCloud->points.size()) {
+      std::cerr << "[ Feature association ] trimming segmented cloud from "
+                << segmentedCloud->points.size() << " to " << metadata_size
+                << " due to metadata mismatch" << std::endl;
+      segmentedCloud->points.resize(metadata_size);
+    }
+    segmentedCloud->width = static_cast<uint32_t>(metadata_size);
+    segmentedCloud->height = metadata_size == 0 ? 0 : 1;
+    cloudSize = segmentedCloud->points.size();
+
     FA_res.outlierCloud.points.reserve(segmentedCloud->size());
-    FA_res.validCloud.points.clear();
     FA_res.validCloud.points.reserve(segmentedCloud->size());
-    FA_res.semanticCloud.points.clear();
     FA_res.semanticCloud.points.reserve(segmentedCloud->size());
 
     index_map.resize(N_SCAN, Horizon_SCAN);
     index_map.fill(-1);
-    const int iter_upper = segmentedCloud->points.size();
+    const int iter_upper = static_cast<int>(segmentedCloud->points.size());
     for (int i = 0; i < iter_upper; ++i) {
-      index_map(segInfo.segmentedCloudRowInd[i],
-                segInfo.segmentedCloudColInd[i]) = i;
+      const int idx_row = static_cast<int>(segInfo.segmentedCloudRowInd[i]);
+      const int idx_col = static_cast<int>(segInfo.segmentedCloudColInd[i]);
+      if (idx_row < 0 || idx_row >= N_SCAN || idx_col < 0 ||
+          idx_col >= Horizon_SCAN) {
+        continue;
+      }
+      index_map(idx_row, idx_col) = i;
     }
   }
 
   // 计算2D ROI区域深度差
   void calculateSmoothness() {
-    neighbor_picked_mat = cv::Mat(N_SCAN, Horizon_SCAN, CV_8SC1, cv::Scalar(0));
+    neighbor_picked_mat = cv::Mat(
+        N_SCAN, Horizon_SCAN, CV_8SC1, cv::Scalar(kNeighborStateEmpty));
     cloud_abs_range_diff.resize(cloudSize, 0);
 
     const auto& rm = rangeMat;
     const int iter_lower = 0;
     const int iter_upper = cloudSize;
     for (int i = iter_lower; i < iter_upper ; ++i) {
-      segmentedCloud->points[i].intensity = 0; // clear for semantic
+      segmentedCloud->points[i].intensity = kPointLabelUnclassified;
 
       row = segInfo.segmentedCloudRowInd[i];
       col = segInfo.segmentedCloudColInd[i];
-      if (row + row_used_num >= N_SCAN || row - row_used_num < 0 ||
-          col + col_used_num >= Horizon_SCAN || col - col_used_num < 0) {
-        neighbor_picked_mat.at<char>(row, col) = -15;
-        cloud_abs_range_diff[i] = 99;
+      if (row < 0 || row >= N_SCAN || col < 0 || col >= Horizon_SCAN) {
+        cloud_abs_range_diff[i] = kInvalidCurvature;
         segmentedCloud->points[i].curvature = cloud_abs_range_diff[i];
         continue;
       }
-      neighbor_picked_mat.at<char>(row, col) = 1;
+      if (row + row_used_num >= N_SCAN || row - row_used_num < 0 ||
+          col + col_used_num >= Horizon_SCAN || col - col_used_num < 0) {
+        neighbor_picked_mat.at<char>(row, col) = kNeighborStateRoiEdge;
+        cloud_abs_range_diff[i] = kInvalidCurvature;
+        segmentedCloud->points[i].curvature = cloud_abs_range_diff[i];
+        continue;
+      }
+      neighbor_picked_mat.at<char>(row, col) = kNeighborStateValid;
       const float center_r = rm.at<float>(row, col);
+      if (!std::isfinite(center_r) || center_r == FLT_MAX ||
+          center_r <= std::numeric_limits<float>::epsilon()) {
+        cloud_abs_range_diff[i] = kInvalidCurvature;
+        segmentedCloud->points[i].curvature = cloud_abs_range_diff[i];
+        continue;
+      }
 
       // 行列平均深度差
       double mean_range_dif = 0;
@@ -161,11 +230,22 @@ class FeatureAssociation {
           ++valid_range_cnt;
         }
       }
+      if (valid_range_cnt == 0 ||
+          center_r <= std::numeric_limits<float>::epsilon()) {
+        cloud_abs_range_diff[i] = kInvalidCurvature;
+        segmentedCloud->points[i].curvature = cloud_abs_range_diff[i];
+        continue;
+      }
       mean_range_dif /= valid_range_cnt;
       cloud_abs_range_diff[i] = std::abs(mean_range_dif) / center_r;
-      if (nf_p.recall_map_plane_thresh <= 0)
+      if (nf_p.recall_map_plane_thresh <= 0) {
         segmentedCloud->points[i].curvature = cloud_abs_range_diff[i];
-      // else curvature = 99
+      } else {
+        // This stage does not populate the "near existing map plane" signal.
+        // Reset curvature so recall logic cannot accidentally consume the
+        // upstream per-point timestamp stored in curvature.
+        segmentedCloud->points[i].curvature = kInvalidCurvature;
+      }
     }
   }
 
@@ -190,33 +270,47 @@ class FeatureAssociation {
 
     int boundary_num{0}, recall_num{0}, recall_num2{0}, recall_num3{0};
     int b_num{0}, b_neightbor_num{0}, a_num{0}, invalid_neighbor_num{0};
+    int skipped_roi_edge_num{0};
 
-    const int iter_lower = col_drop_num;
-    const int iter_upper = cloudSize - col_drop_num -1;
+    const int iter_lower = std::min(col_drop_num, cloudSize);
+    const int iter_upper = std::max(iter_lower, cloudSize - col_drop_num - 1);
     // 1. 检测离群点
     for (int i = iter_lower; i < iter_upper ; ++i) {
       row = segInfo.segmentedCloudRowInd[i];
       col = segInfo.segmentedCloudColInd[i];
+      if (row < 0 || row >= N_SCAN || col < 0 || col >= Horizon_SCAN) {
+        segmentedCloud->points[i].intensity = kPointLabelDroppedScanEdge;
+        continue;
+      }
 
-      // 边界点 膨胀点判断
-      if (neighbor_picked_mat.at<char>(row, col) <= 0) {
-        // 0 格子内没有点
-        // -15 有点且越界
-        // -10 B类膨胀点
-        if (neighbor_picked_mat.at<char>(row, col) == -10 &&
-            segmentedCloud->points[i].intensity >= 0) {
-          segmentedCloud->points[i].intensity = -11;
-          neighbor_picked_mat.at<char>(row, col) == -11;
-          ++b_neightbor_num;
-        }
+      auto &point = segmentedCloud->points[i];
+      char &picked_state = neighbor_picked_mat.at<char>(row, col);
+
+      // Points at the ROI edge do not have a full neighborhood window.
+      // Keep them eligible for odometry, but skip boundary classification.
+      if (picked_state == kNeighborStateRoiEdge) {
+        ++skipped_roi_edge_num;
         continue;
       }
-      // 超出边界，标记当前点无效
-      if (neighbor_picked_mat.at<uchar>(row, col)== -15) {
-        segmentedCloud->points[i].intensity = -15;
+      if (picked_state == kNeighborStateNoiseB &&
+          point.intensity >= kPointLabelUnclassified) {
+        point.intensity = kPointLabelNoiseBNeighbor;
+        picked_state = kNeighborStateNoiseBNeighbor;
+        ++b_neightbor_num;
         continue;
       }
+      // kNeighborStateEmpty: 格子内没有点
+      // kNeighborStateNoiseA / kNeighborStateNoiseBNeighbor: 已被前序规则处理
+      if (picked_state <= kNeighborStateEmpty)
+        continue;
+
       const float center_r = rm.at<float>(row, col);
+      if (!std::isfinite(center_r) || center_r == FLT_MAX ||
+          center_r <= std::numeric_limits<float>::epsilon()) {
+        point.intensity = kPointLabelDroppedScanEdge;
+        picked_state = kNeighborStateDroppedScanEdge;
+        continue;
+      }
 
       ROI_rm.setTo(0);
       d_ROI_rm.setTo(0);
@@ -282,19 +376,20 @@ class FeatureAssociation {
               neighbor_row < 0 || neighbor_row >= N_SCAN)
             continue;
           // B neighbor is selected
-          neighbor_picked_mat.at<char>(neighbor_row, neighbor_col) = -10;
+          neighbor_picked_mat.at<char>(neighbor_row, neighbor_col) =
+              kNeighborStateNoiseB;
         }
       }
       if (B_edge_jump_dir.size()) {
-        neighbor_picked_mat.at<char>(row, col) = -10;
-        segmentedCloud->points[i].intensity = -10;
+        neighbor_picked_mat.at<char>(row, col) = kNeighborStateNoiseB;
+        segmentedCloud->points[i].intensity = kPointLabelNoiseB;
         continue; // B is selected
       }
 
       // 滤除A类噪点--多边孤立（凸起、凹陷点、或孤立点）
       if (A_edge_jump_cnt > 3) {
-        neighbor_picked_mat.at<char>(row, col) = -9;
-        segmentedCloud->points[i].intensity = -9;
+        neighbor_picked_mat.at<char>(row, col) = kNeighborStateNoiseA;
+        segmentedCloud->points[i].intensity = kPointLabelNoiseA;
       }
       // TODO: A类需要膨胀？需要调试
     }
@@ -308,20 +403,22 @@ class FeatureAssociation {
     if (nf_p.recall_map_plane_thresh > 0) {
       for (int i = iter_lower; i < iter_upper; ++i) {
         auto& pt = segmentedCloud->points[i];
-        if (pt.intensity >= 0)
+        if (pt.intensity >= kPointLabelUnclassified)
           continue;
         ++pseudo_noise_num;
         int row = segInfo.segmentedCloudRowInd[i];
         int col = segInfo.segmentedCloudColInd[i];
+        if (row < 0 || row >= N_SCAN || col < 0 || col >= Horizon_SCAN)
+          continue;
         // 离群点在已有地图附近
         //  TODO:mapping内计算curvature部分移到这里
-        if (pt.curvature < 99) {
+        if (pt.curvature < kInvalidCurvature) {
           // TODO: 且附近地图法向量平均夹角较小
           // if (pt.curvature > 5 * D2R)
           //   continue;
           if (cloud_abs_range_diff[i] < nf_p.recall_map_plane_thresh) {
             ++recall_num;
-            pt.intensity = 2;
+            pt.intensity = kPointLabelRecalledByMapPlane;
           }
         }
         // 离群点远离地图 则需要用scan邻域判断
@@ -365,10 +462,10 @@ class FeatureAssociation {
           float line_ratio = lbd[0] / 1.;
 
           if (lbd[0] < nf_p.pca_thresh[0]) {
-            pt.intensity = 4;
+            pt.intensity = kPointLabelRecalledByPcaEigenvalue0;
             ++recall_num2;
           } else if (lbd[2] < nf_p.pca_thresh[2]) {
-            pt.intensity = 6;
+            pt.intensity = kPointLabelRecalledByPcaEigenvalue2;
             ++recall_num3;
           }
         }
@@ -376,15 +473,18 @@ class FeatureAssociation {
     }
     // 3.点云分类
     for (int i = iter_lower; i < iter_upper; ++i) {
-      if (segmentedCloud->points[i].intensity == 1) {
+      if (segmentedCloud->points[i].intensity == kPointLabelOutlier) {
         FA_res.outlierCloud.points.push_back(segmentedCloud->points[i]);
-      } else if (segmentedCloud->points[i].intensity == 2 ||
-                 segmentedCloud->points[i].intensity == 4 ||
-                 segmentedCloud->points[i].intensity == 6) {
+      } else if (segmentedCloud->points[i].intensity ==
+                     kPointLabelRecalledByMapPlane ||
+                 segmentedCloud->points[i].intensity ==
+                     kPointLabelRecalledByPcaEigenvalue0 ||
+                 segmentedCloud->points[i].intensity ==
+                     kPointLabelRecalledByPcaEigenvalue2) {
         FA_res.validCloud.points.push_back(segmentedCloud->points[i]);
         FA_res.outlierCloud.points.push_back(segmentedCloud->points[i]);
       } else {
-        if (segmentedCloud->points[i].intensity < 0) {
+        if (segmentedCloud->points[i].intensity < kPointLabelUnclassified) {
           FA_res.outlierCloud.points.push_back(segmentedCloud->points[i]);
           ++boundary_num;
         } else {
@@ -393,13 +493,13 @@ class FeatureAssociation {
       }
     }
     // 数组边界认为拖点
-    for (int i = 0; i < iter_lower; ++i) {
-      segmentedCloud->points[i].intensity = -19;
+    for (int i = 0; i < iter_lower && i < cloudSize; ++i) {
+      segmentedCloud->points[i].intensity = kPointLabelDroppedScanEdge;
       FA_res.outlierCloud.points.push_back(segmentedCloud->points[i]);
       ++boundary_num;
     }
     for (int i = iter_upper; i < cloudSize; ++i) {
-      segmentedCloud->points[i].intensity = -19;
+      segmentedCloud->points[i].intensity = kPointLabelDroppedScanEdge;
       FA_res.outlierCloud.points.push_back(segmentedCloud->points[i]);
       ++boundary_num;
     }
@@ -407,19 +507,24 @@ class FeatureAssociation {
     for (int row = 0; row < N_SCAN; ++row) {
       for (int col = 0; col < Horizon_SCAN; ++col) {
         int picked_value = neighbor_picked_mat.at<char>(row, col);
-        if (picked_value == -10 || picked_value == -11)
+        if (picked_value == kNeighborStateNoiseB ||
+            picked_value == kNeighborStateNoiseBNeighbor)
           ++b_num;
-        else if (picked_value == -9)
+        else if (picked_value == kNeighborStateNoiseA)
           ++a_num;
-        else if (picked_value == -20 || picked_value == -19)
+        else if (picked_value == kNeighborStateInvalidLegacy ||
+                 picked_value == kNeighborStateDroppedScanEdge)
           ++invalid_neighbor_num;
       }
     }
 
-    std::cout << "[ Pick boundary] b_num(-10): " << b_num
-          << " b_neightbor_num(-11): " << b_neightbor_num
-          << " a_num(-9): " << a_num
-          << " invalid_neighbor_num(-20): " << invalid_neighbor_num
+    std::cout << "[ Pick boundary] b_num(" << kNeighborStateNoiseB << "): "
+          << b_num << " b_neightbor_num(" << kNeighborStateNoiseBNeighbor
+          << "): " << b_neightbor_num << " a_num(" << kNeighborStateNoiseA
+          << "): " << a_num << " invalid_neighbor_num("
+          << kNeighborStateInvalidLegacy << "/" << kNeighborStateDroppedScanEdge
+          << "): " << invalid_neighbor_num << " skipped_roi_edge("
+          << kNeighborStateRoiEdge << "): " << skipped_roi_edge_num
           << " pseudo_noise: "
           << b_num + b_neightbor_num + a_num + invalid_neighbor_num << "/"
           << cloudSize << std::endl;

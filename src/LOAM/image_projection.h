@@ -202,20 +202,29 @@ class ImageProjection {
   }
 
   void resetParameters() {
+    const size_t max_cloud_size = static_cast<size_t>(N_SCAN) * Horizon_SCAN;
+
     groundCloud->clear();
     groundCloud->reserve(groundScanInd * Horizon_SCAN);
     segmentedCloud->clear();
-    segmentedCloud->reserve(N_SCAN * Horizon_SCAN);
+    segmentedCloud->reserve(max_cloud_size);
     segmentedCloudPure->clear();
-    segmentedCloudPure->reserve(N_SCAN * Horizon_SCAN);
+    segmentedCloudPure->reserve(max_cloud_size);
     outlierCloud->clear();
     laserScanCloud->clear();
-    laserScanCloud->reserve(N_SCAN * Horizon_SCAN);
+    laserScanCloud->reserve(max_cloud_size);
 
     lidarCloud->clear();
     lidarCloudDense->clear();
-    lidarCloudDense->points.resize(N_SCAN * Horizon_SCAN);
-    // segMsg.segmentedCloudTimeDense.clear();
+    lidarCloudDense->points.resize(max_cloud_size);
+
+    segMsg.startRingIndex.assign(N_SCAN, 0);
+    segMsg.endRingIndex.assign(N_SCAN, 0);
+    segMsg.segmentedCloudGroundFlag.assign(max_cloud_size, false);
+    segMsg.segmentedCloudColInd.assign(max_cloud_size, 0);
+    segMsg.segmentedCloudRowInd.assign(max_cloud_size, 0);
+    segMsg.segmentedCloudRange.assign(max_cloud_size, 0.0);
+    segMsg.segmentedCloudTimeDense.clear();
     segMsg.start_end_cloud.clear();
 
     rangeMat = cv::Mat(N_SCAN, Horizon_SCAN, CV_32F, cv::Scalar::all(FLT_MAX));
@@ -260,8 +269,8 @@ class ImageProjection {
       if (rowIdn < 0 || rowIdn >= N_SCAN) {
         continue;
       }
-      max_col = rowIdn > max_row ? rowIdn : max_row;
-      min_col = rowIdn < min_row ? rowIdn : min_row;
+      max_row = rowIdn > max_row ? static_cast<int>(rowIdn) : max_row;
+      min_row = rowIdn < min_row ? static_cast<int>(rowIdn) : min_row;
 
       // columnIdn
       horizonAngle = atan2(thisPoint.x, thisPoint.y) * R2D;
@@ -272,8 +281,8 @@ class ImageProjection {
           columnIdn >= Horizon_SCAN - column_drop_num) {
         continue;
       }
-      max_row = columnIdn > max_row ? columnIdn : max_row;
-      min_row = columnIdn < min_row ? columnIdn : min_row;
+      max_col = columnIdn > max_col ? static_cast<int>(columnIdn) : max_col;
+      min_col = columnIdn < min_col ? static_cast<int>(columnIdn) : min_col;
 
       // range
       range = sqrt(x2_y2 + thisPoint.z * thisPoint.z);
@@ -344,6 +353,7 @@ class ImageProjection {
   }
 
   void cloudSegmentation() {
+    const size_t max_segmented_size = segMsg.segmentedCloudRowInd.size();
 #if CLOUD_SEGEMENTATION
     // segmentation process
     for (size_t i = 0; i < N_SCAN; ++i)
@@ -374,6 +384,12 @@ class ImageProjection {
           }
           // mark ground points so they will not be considered as edge
           // features later
+          if (static_cast<size_t>(sizeOfSegCloud) >= max_segmented_size) {
+            std::cerr << "[ Image projection ] segmented metadata overflow: "
+                      << sizeOfSegCloud << " >= " << max_segmented_size
+                      << std::endl;
+            continue;
+          }
           segMsg.segmentedCloudGroundFlag[sizeOfSegCloud] =
               groundMat.at<int8_t>(i, j);
           // mark the points' column index for marking occlusion later
@@ -403,6 +419,12 @@ class ImageProjection {
       for (size_t j = 0; j < Horizon_SCAN; ++j) {
         if (rangeMat.at<float>(i, j) == FLT_MAX)
           continue;
+        if (static_cast<size_t>(sizeOfSegCloud) >= max_segmented_size) {
+          std::cerr << "[ Image projection ] segmented metadata overflow: "
+                    << sizeOfSegCloud << " >= " << max_segmented_size
+                    << std::endl;
+          continue;
+        }
         segMsg.segmentedCloudColInd[sizeOfSegCloud] = j;
         segMsg.segmentedCloudRowInd[sizeOfSegCloud] = i;
         segMsg.segmentedCloudRange[sizeOfSegCloud] =
@@ -411,6 +433,13 @@ class ImageProjection {
         ++sizeOfSegCloud;
       }
 #endif
+
+    segMsg.segmentedCloudGroundFlag.resize(sizeOfSegCloud);
+    segMsg.segmentedCloudColInd.resize(sizeOfSegCloud);
+    segMsg.segmentedCloudRowInd.resize(sizeOfSegCloud);
+    segMsg.segmentedCloudRange.resize(sizeOfSegCloud);
+    segmentedCloud->width = static_cast<uint32_t>(segmentedCloud->size());
+    segmentedCloud->height = segmentedCloud->empty() ? 0 : 1;
   }
 
   void labelComponents(int row, int col) {
@@ -503,14 +532,21 @@ class ImageProjection {
 
   // 输出
   void setSegmentationResult() {
+    const size_t ground_scan_limit =
+        std::min(static_cast<size_t>(N_SCAN),
+                 static_cast<size_t>(std::max(groundScanInd, 0) + 1));
+    const double raw_ratio = lidarCloud->empty()
+                                 ? 0.0
+                                 : laserScanCloud->size() /
+                                       static_cast<double>(lidarCloud->size());
     std::cout << "[ Image projection] valid raw ratio=" << laserScanCloud->size()
            << "/" << lidarCloud->size() << "="
-           << laserScanCloud->size() / double(lidarCloud->size()) << "";
+           << raw_ratio << "";
 
     // 调试
     int valid_pt_num = groundScanInd * Horizon_SCAN;
     if (1) {
-      for (size_t i = 0; i <= groundScanInd; ++i) {
+      for (size_t i = 0; i < ground_scan_limit; ++i) {
         for (size_t j = 0; j < Horizon_SCAN; ++j) {
           if (groundMat.at<int8_t>(i, j) == 1)
             groundCloud->push_back(
@@ -543,9 +579,13 @@ class ImageProjection {
         }
       }
     }
+    const double segmented_ratio =
+        laserScanCloud->empty()
+            ? 0.0
+            : segmentedCloud->size() / static_cast<double>(laserScanCloud->size());
     std::cout << ", segmentedCloud: " << segmentedCloud->size()
            << " pure(no gnd): " << segmentedCloudPure->size() << ", ratio="
-           << double(segmentedCloud->size()) / laserScanCloud->size() << std::endl;
+           << segmented_ratio << std::endl;
 
     // set result
     segClouds.fullCloudIndex = *fullCloudIndex;
