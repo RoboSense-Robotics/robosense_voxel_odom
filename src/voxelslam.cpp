@@ -1649,11 +1649,7 @@ public:
           time_cost_drop_ << val << ",";
         }
         time_cost_drop_ << std::endl;
-        time_cost_total_ << "drop," << col_val.back() 
-          << "," << std::to_string(std::chrono::duration<double>(start.time_since_epoch()).count())
-          << "," << std::to_string(std::chrono::duration<double>(end.time_since_epoch()).count())
-          << "," << col_val.front()
-          << std::endl;
+        log_time_cost_total_row("drop", col_val.back(), start, end, std::to_string(col_val.front()), "");
         if(sleep_duration_>0)
         {
           std::this_thread::sleep_for(std::chrono::milliseconds(sleep_duration_));
@@ -2240,8 +2236,10 @@ public:
             img_time_buf.pop_front();
             img_buf.pop_front();
           }
-          tracking_manager_ptr->RemoveOlderMeasurements(x_buf[0].t);
           mBuf.unlock();
+        }
+        {
+          tracking_manager_ptr->RemoveOlderMeasurements(x_buf[0].t);
         }
 
         for(int i=mgsize; i<win_count; i++)
@@ -2316,11 +2314,7 @@ public:
           time_cost_init_ << val << ",";
         }
         time_cost_init_ << std::endl;
-        time_cost_total_ << "init," << col_val.back()
-          << "," << std::to_string(std::chrono::duration<double>(start.time_since_epoch()).count())
-          << "," << std::to_string(std::chrono::duration<double>(end.time_since_epoch()).count())
-          << "," << col_val.front()
-          << std::endl;
+        log_time_cost_total_row("init", col_val.back(), start, end, std::to_string(col_val.front()), "");
       }
       else
       {
@@ -2340,12 +2334,7 @@ public:
           time_cost_lvio_ << val << ",";
         }
         time_cost_lvio_ << std::endl;
-        time_cost_total_ << "lvio," << col_val.back()
-          << "," << std::to_string(std::chrono::duration<double>(start.time_since_epoch()).count())
-          << "," << std::to_string(std::chrono::duration<double>(end.time_since_epoch()).count())
-          << "," << col_val.front()
-          << "," << std::to_string(x_curr.t)
-          << std::endl;
+        log_time_cost_total_row("lvio", col_val.back(), start, end, std::to_string(col_val.front()), std::to_string(x_curr.t));
       }
       
     }
@@ -2444,4 +2433,3 @@ int main(int argc, char **argv)
   std::cout << "voxelslam exit" << std::endl;
   return 0;
 }
-

@@ -4,10 +4,160 @@
 
 namespace slam_cam
 {
+namespace
+{
+
+int FindTimestampIndex(const std::vector<double> &timestamps, const double timestamp)
+{
+  for(int i = static_cast<int>(timestamps.size()) - 1; i >= 0; --i)
+  {
+    if(timestamp == timestamps[i])
+    {
+      return i;
+    }
+    if(timestamp > timestamps[i])
+    {
+      break;
+    }
+  }
+  return -1;
+}
+
+void UpdateLandmarkEstimate(
+  const std::vector<OctoTree*> &landmark_octoptrs,
+  const std::vector<double> &landmark_weights,
+  const std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> &landmark_pws,
+  bool &freeze_flag,
+  Eigen::Vector3d &landmark_pw,
+  bool &has_landmark,
+  int &landmark_nums)
+{
+  if(freeze_flag || landmark_pws.empty())
+  {
+    return;
+  }
+
+  if(landmark_pws.size() == 1)
+  {
+    landmark_pw = landmark_pws[0];
+    has_landmark = true;
+    landmark_nums = 1;
+    return;
+  }
+
+  const int N = static_cast<int>(landmark_octoptrs.size());
+  bool ok_ptr{true};
+  bool ok_p3d{false};
+  Eigen::Vector3d v = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d P = Eigen::Matrix3d::Zero();
+  double weight_sum{0.};
+  for(int i=1; i<N; i++)
+  {
+    if(landmark_octoptrs[i] != landmark_octoptrs[0])
+    {
+      ok_ptr = false;
+      break;
+    }
+  }
+  for(int i=0; i<N; i++)
+  {
+    v += landmark_weights[i] * landmark_pws[i];
+    P += landmark_weights[i] * landmark_pws[i] * landmark_pws[i].transpose();
+    weight_sum += landmark_weights[i];
+  }
+  Eigen::Vector3d center = v/weight_sum;
+  Eigen::Matrix3d cov = P/weight_sum - center*center.transpose();
+  double std = std::sqrt(cov(0,0)+cov(1,1)+cov(2,2));
+  if(std < landmark_octoptrs[0]->quater_length)
+  {
+    ok_p3d = true;
+  }
+  if(ok_ptr && ok_p3d)
+  {
+    landmark_pw = center;
+    has_landmark = true;
+    landmark_nums = N;
+    if(Tracking::landmark_freeze_num_>0 && landmark_nums>=Tracking::landmark_freeze_num_)
+    {
+      freeze_flag = true;
+    }
+  }
+  else
+  {
+    has_landmark = false;
+    landmark_nums = 0;
+  }
+}
+
+} // namespace
+
 int Tracking::landmark_freeze_num_{-1};
 
-void Tracking::RemoveOlderMeasurements(const double timestamp)
+void Tracking::CopyTo(Tracking &tracking) const
 {
+  if(this == &tracking)
+  {
+    return;
+  }
+  std::scoped_lock lock(mtx_, tracking.mtx_);
+  tracking.id_ = id_;
+  tracking.uvs_ = uvs_;
+  tracking.bearings_ = bearings_;
+  tracking.timestamps_ = timestamps_;
+  tracking.to_delete_ = to_delete_;
+  tracking.landmark_timestamps_ = landmark_timestamps_;
+  tracking.landmark_uvs_ = landmark_uvs_;
+  tracking.landmark_bearings_ = landmark_bearings_;
+  tracking.landmark_pws_ = landmark_pws_;
+  tracking.landmark_octoptrs_ = landmark_octoptrs_;
+  tracking.landmark_weights_ = landmark_weights_;
+  tracking.landmark_pw_ = landmark_pw_;
+  tracking.freeze_flag_ = freeze_flag_;
+  tracking.has_landmark_ = has_landmark_;
+  tracking.landmark_nums_ = landmark_nums_;
+  tracking.landmark_timestamps_mid_ = landmark_timestamps_mid_;
+  tracking.landmark_uvs_mid_ = landmark_uvs_mid_;
+  tracking.landmark_bearings_mid_ = landmark_bearings_mid_;
+  tracking.landmark_pws_mid_ = landmark_pws_mid_;
+  tracking.landmark_octoptrs_mid_ = landmark_octoptrs_mid_;
+  tracking.landmark_weights_mid_ = landmark_weights_mid_;
+  tracking.landmark_pw_mid_ = landmark_pw_mid_;
+  tracking.freeze_flag_mid_ = freeze_flag_mid_;
+  tracking.has_landmark_mid_ = has_landmark_mid_;
+  tracking.landmark_nums_mid_ = landmark_nums_mid_;
+}
+
+void Tracking::AddMeasurement(double timestamp, const Eigen::Vector2d &uv_dist, const Eigen::Vector3d &bearing)
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  uvs_.push_back(uv_dist);
+  bearings_.push_back(bearing);
+  timestamps_.push_back(timestamp);
+}
+
+bool Tracking::EmptyMeasurements() const
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  return timestamps_.empty();
+}
+
+bool Tracking::GetMeasurement(double timestamp, TrackingMeasurement &measurement) const
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  const int idx = FindTimestampIndex(timestamps_, timestamp);
+  if(idx < 0)
+  {
+    return false;
+  }
+  measurement.timestamp = timestamps_[idx];
+  measurement.uv = uvs_[idx];
+  measurement.bearing = bearings_[idx];
+  return true;
+}
+
+bool Tracking::RemoveOlderMeasurementsAndCheckEmpty(const double timestamp)
+{
+  std::lock_guard<std::mutex> lock(mtx_);
   assert(timestamps_.size() == uvs_.size());
   assert(timestamps_.size() == bearings_.size());
 
@@ -15,82 +165,31 @@ void Tracking::RemoveOlderMeasurements(const double timestamp)
   auto it2 = uvs_.begin();
   auto it3 = bearings_.begin();
 
-  while (it1 != timestamps_.end()) 
+  while (it1 != timestamps_.end())
   {
-    if (*it1 <= timestamp) 
+    if (*it1 <= timestamp)
     {
       it1 = timestamps_.erase(it1);
       it2 = uvs_.erase(it2);
       it3 = bearings_.erase(it3);
     }
-    else 
+    else
     {
       break;
     }
   }
+  return timestamps_.empty();
 }
-void Tracking::UpdateLandmarkByOdom(const int idx, const double weight, const Eigen::Vector3d &hit_pw, OctoTree *hit_octo)
+void Tracking::UpdateLandmarkByOdom(const TrackingMeasurement &measurement, const double weight, const Eigen::Vector3d &hit_pw, OctoTree *hit_octo)
 {
-  landmark_timestamps_.emplace_back(timestamps_[idx]);
-  landmark_uvs_.emplace_back(uvs_[idx]);
-  landmark_bearings_.emplace_back(bearings_[idx]);
+  std::lock_guard<std::mutex> lock(mtx_);
+  landmark_timestamps_.emplace_back(measurement.timestamp);
+  landmark_uvs_.emplace_back(measurement.uv);
+  landmark_bearings_.emplace_back(measurement.bearing);
   landmark_pws_.emplace_back(hit_pw);
   landmark_octoptrs_.emplace_back(hit_octo);
   landmark_weights_.emplace_back(weight);
-  if(!freeze_flag_ && !landmark_pws_.empty())
-  {
-    if(landmark_pws_.size() == 1)
-    {
-      landmark_pw_ = landmark_pws_[0];
-      has_landmark_ = true;
-      landmark_nums_ = 1;
-    }
-    else
-    {
-      const int N = landmark_octoptrs_.size();
-      bool ok_ptr{true};
-      bool ok_p3d{false};
-      Eigen::Vector3d v = Eigen::Vector3d::Zero();
-      Eigen::Matrix3d P = Eigen::Matrix3d::Zero();
-      double weight_sum{0.};
-      for(int i=1; i<N; i++)
-      {
-        if(landmark_octoptrs_[i] != landmark_octoptrs_[0])
-        {
-          ok_ptr = false;
-          break;
-        }
-      }
-      for(int i=0; i<N; i++)
-      {
-        v += landmark_weights_[i] * landmark_pws_[i];
-        P += landmark_weights_[i] * landmark_pws_[i] * landmark_pws_[i].transpose();
-        weight_sum += landmark_weights_[i];
-      }
-      Eigen::Vector3d center = v/weight_sum;
-      Eigen::Matrix3d cov = P/weight_sum - center*center.transpose();
-      double std = std::sqrt(cov(0,0)+cov(1,1)+cov(2,2));
-      if(std < landmark_octoptrs_[0]->quater_length)
-      {
-        ok_p3d = true;
-      }
-      if(ok_ptr && ok_p3d)
-      {
-        landmark_pw_ = center;
-        has_landmark_ = true;
-        landmark_nums_ = N;
-        if(landmark_freeze_num_>0 && landmark_nums_>=landmark_freeze_num_)
-        {
-          freeze_flag_ = true;
-        }
-      }
-      else
-      {
-        has_landmark_ = false;
-        landmark_nums_ = 0;
-      }
-    }
-  }
+  UpdateLandmarkEstimate(landmark_octoptrs_, landmark_weights_, landmark_pws_, freeze_flag_, landmark_pw_, has_landmark_, landmark_nums_);
 }
 bool Tracking::GetVisualFactorByOdom(const std::vector<double> &timestamps, 
     Eigen::Vector3d &pw, 
@@ -98,6 +197,7 @@ bool Tracking::GetVisualFactorByOdom(const std::vector<double> &timestamps,
     std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d>> &uvs,
     double &coeff)
 {
+  std::lock_guard<std::mutex> lock(mtx_);
   bool has_obs{false};
   if(has_landmark_)
   {
@@ -133,68 +233,36 @@ bool Tracking::GetVisualFactorByOdom(const std::vector<double> &timestamps,
   }
   return has_obs;
 }
-void Tracking::UpdateLandmarkByLocalBA(const int idx, const double weight, const Eigen::Vector3d &hit_pw, OctoTree *hit_octo)
+bool Tracking::GetLandmarkObservationByOdom(double timestamp, Eigen::Vector3d &pw, TrackingMeasurement &measurement) const
 {
-  landmark_timestamps_mid_.emplace_back(timestamps_[idx]);
-  landmark_uvs_mid_.emplace_back(uvs_[idx]);
-  landmark_bearings_mid_.emplace_back(bearings_[idx]);
+  std::lock_guard<std::mutex> lock(mtx_);
+  if(!has_landmark_)
+  {
+    return false;
+  }
+
+  const int idx = FindTimestampIndex(timestamps_, timestamp);
+  if(idx < 0)
+  {
+    return false;
+  }
+
+  pw = landmark_pw_;
+  measurement.timestamp = timestamps_[idx];
+  measurement.uv = uvs_[idx];
+  measurement.bearing = bearings_[idx];
+  return true;
+}
+void Tracking::UpdateLandmarkByLocalBA(const TrackingMeasurement &measurement, const double weight, const Eigen::Vector3d &hit_pw, OctoTree *hit_octo)
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  landmark_timestamps_mid_.emplace_back(measurement.timestamp);
+  landmark_uvs_mid_.emplace_back(measurement.uv);
+  landmark_bearings_mid_.emplace_back(measurement.bearing);
   landmark_pws_mid_.emplace_back(hit_pw);
   landmark_octoptrs_mid_.emplace_back(hit_octo);
   landmark_weights_mid_.emplace_back(weight);
-  if(!freeze_flag_mid_ && !landmark_pws_mid_.empty())
-  {
-    if(landmark_pws_mid_.size() == 1)
-    {
-      landmark_pw_mid_ = landmark_pws_mid_[0];
-      has_landmark_mid_ = true;
-      landmark_nums_mid_ = 1;
-    }
-    else
-    {
-      const int N = landmark_octoptrs_mid_.size();
-      bool ok_ptr{true};
-      bool ok_p3d{false};
-      Eigen::Vector3d v = Eigen::Vector3d::Zero();
-      Eigen::Matrix3d P = Eigen::Matrix3d::Zero();
-      double weight_sum{0.};
-      for(int i=1; i<N; i++)
-      {
-        if(landmark_octoptrs_mid_[i] != landmark_octoptrs_mid_[0])
-        {
-          ok_ptr = false;
-          break;
-        }
-      }
-      for(int i=0; i<N; i++)
-      {
-        v += landmark_weights_mid_[i] * landmark_pws_mid_[i];
-        P += landmark_weights_mid_[i] * landmark_pws_mid_[i] * landmark_pws_mid_[i].transpose();
-        weight_sum += landmark_weights_mid_[i];
-      }
-      Eigen::Vector3d center = v/weight_sum;
-      Eigen::Matrix3d cov = P/weight_sum - center*center.transpose();
-      double std = std::sqrt(cov(0,0)+cov(1,1)+cov(2,2));
-      if(std < landmark_octoptrs_mid_[0]->quater_length)
-      {
-        ok_p3d = true;
-      }
-      if(ok_ptr && ok_p3d)
-      {
-        landmark_pw_mid_ = center;
-        has_landmark_mid_ = true;
-        landmark_nums_mid_ = N;
-        if(landmark_freeze_num_>0 && landmark_nums_mid_>=landmark_freeze_num_)
-        {
-          freeze_flag_mid_ = true;
-        }
-      }
-      else
-      {
-        has_landmark_mid_ = false;
-        landmark_nums_mid_ = 0;
-      }
-    }
-  }
+  UpdateLandmarkEstimate(landmark_octoptrs_mid_, landmark_weights_mid_, landmark_pws_mid_, freeze_flag_mid_, landmark_pw_mid_, has_landmark_mid_, landmark_nums_mid_);
 }
 bool Tracking::GetVisualFactorByLocalBA(const std::vector<double> &timestamps, 
     Eigen::Vector3d &pw, 
@@ -202,6 +270,7 @@ bool Tracking::GetVisualFactorByLocalBA(const std::vector<double> &timestamps,
     std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d>> &uvs,
     double &coeff)
 {
+  std::lock_guard<std::mutex> lock(mtx_);
   bool has_obs{false};
   if(has_landmark_)
   {
@@ -238,22 +307,24 @@ bool Tracking::GetVisualFactorByLocalBA(const std::vector<double> &timestamps,
   return has_obs;
 }
 
+size_t Tracking::GetId() const
+{
+  return id_;
+}
+
 void TrackingManager::AddNewTracking(size_t id, double timestamp, Eigen::Vector2d uv_dist, Eigen::Vector3d bearing)
 {
   std::lock_guard<std::mutex> lck_trackings(mtx_trackings_);
-  if (id_tracking_map_.find(id) != id_tracking_map_.end()) 
+  auto it = id_tracking_map_.find(id);
+  if (it != id_tracking_map_.end())
   {
-    std::shared_ptr<Tracking> tracking = id_tracking_map_.at(id);
-    tracking->uvs_.push_back(uv_dist);
-    tracking->bearings_.push_back(bearing);
-    tracking->timestamps_.push_back(timestamp);
+    it->second->AddMeasurement(timestamp, uv_dist, bearing);
     return;
   }
+
   std::shared_ptr<Tracking> tracking = std::make_shared<Tracking>();
   tracking->id_ = id;
-  tracking->uvs_.push_back(uv_dist);
-  tracking->bearings_.push_back(bearing);
-  tracking->timestamps_.push_back(timestamp);
+  tracking->AddMeasurement(timestamp, uv_dist, bearing);
   id_tracking_map_[id] = tracking;
 }
 
@@ -265,33 +336,46 @@ void TrackingManager::SetTrackFrame(double timestamp, std::vector<size_t> &ids)
 
 bool TrackingManager::GetTrackingClone(size_t id, Tracking &tracking)
 {
-  std::lock_guard<std::mutex> lck_trackings(mtx_trackings_);
-  if(id_tracking_map_.find(id)==id_tracking_map_.end())
+  std::shared_ptr<Tracking> tracking_ptr;
   {
-    return false;
+    std::lock_guard<std::mutex> lck_trackings(mtx_trackings_);
+    auto it = id_tracking_map_.find(id);
+    if(it == id_tracking_map_.end())
+    {
+      return false;
+    }
+    tracking_ptr = it->second;
   }
-  tracking = *id_tracking_map_.at(id);
+  tracking_ptr->CopyTo(tracking);
   return true;
 }
 
 bool TrackingManager::GetTrackingPtrs(double timestamp, std::vector<std::shared_ptr<Tracking>> &tracking_ptrs)
 {
   tracking_ptrs.clear();
-  std::lock_guard<std::mutex> lck_trackings(mtx_trackings_);
-  if(time_ids_map_.find(timestamp)!=time_ids_map_.end())
+  std::vector<size_t> ids;
   {
-    std::vector<size_t> ids = time_ids_map_.at(timestamp);
+    std::lock_guard<std::mutex> lck_ids(mtx_ids_);
+    auto it = time_ids_map_.find(timestamp);
+    if(it == time_ids_map_.end())
+    {
+      return false;
+    }
+    ids = it->second;
+  }
+  {
+    std::lock_guard<std::mutex> lck_trackings(mtx_trackings_);
     tracking_ptrs.reserve(ids.size());
     for(size_t id:ids)
     {
-      if(id_tracking_map_.find(id)!=id_tracking_map_.end())
+      auto it = id_tracking_map_.find(id);
+      if(it != id_tracking_map_.end())
       {
-        tracking_ptrs.emplace_back(id_tracking_map_.at(id));
+        tracking_ptrs.emplace_back(it->second);
       }
     }
-    return true;
   }
-  return false;
+  return true;
 }
 
 void TrackingManager::RemoveOlderMeasurements(const double timestamp)
@@ -300,8 +384,7 @@ void TrackingManager::RemoveOlderMeasurements(const double timestamp)
     std::lock_guard<std::mutex> lck_trackings(mtx_trackings_);
     for(auto it = id_tracking_map_.begin(); it != id_tracking_map_.end();) 
     {
-      it->second->RemoveOlderMeasurements(timestamp);
-      if (it->second->timestamps_.empty()) 
+      if (it->second->RemoveOlderMeasurementsAndCheckEmpty(timestamp))
       {
         id_tracking_map_.erase(it++);
       } 
@@ -356,10 +439,22 @@ void TrackingManager::AddNewLocalBAPose(const double timestamp, Eigen::Matrix3d 
 void TrackingManager::GetSize(std::vector<int> &lengths)
 {
   lengths.clear();
-  lengths.emplace_back(id_tracking_map_.size());
-  lengths.emplace_back(time_ids_map_.size());
-  lengths.emplace_back(time_pose_cam_to_world_map_.size());
-  lengths.emplace_back(time_pose_cam_to_world_mid_map_.size());
+  {
+    std::lock_guard<std::mutex> lck_trackings(mtx_trackings_);
+    lengths.emplace_back(id_tracking_map_.size());
+  }
+  {
+    std::lock_guard<std::mutex> lck_ids(mtx_ids_);
+    lengths.emplace_back(time_ids_map_.size());
+  }
+  {
+    std::lock_guard<std::mutex> lck_poses(mtx_poses_);
+    lengths.emplace_back(time_pose_cam_to_world_map_.size());
+  }
+  {
+    std::lock_guard<std::mutex> lck_poses_mid(mtx_poses_mid_);
+    lengths.emplace_back(time_pose_cam_to_world_mid_map_.size());
+  }
 }
 
 } // namespace slam_cam

@@ -11,15 +11,27 @@ class OctoTree;
 namespace slam_cam
 {
 
+struct TrackingMeasurement
+{
+  double timestamp{0.};
+  Eigen::Vector2d uv{Eigen::Vector2d::Zero()};
+  Eigen::Vector3d bearing{Eigen::Vector3d::Zero()};
+};
+
 class Tracking 
 {
 public:
+  Tracking() = default;
   size_t id_{0};
   std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d>> uvs_; // pixel coordinates in raw img
   std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> bearings_; // undistored and normalized bearing vectors
   std::vector<double> timestamps_;
   bool to_delete_{false};
-  void RemoveOlderMeasurements(const double timestamp);
+  void CopyTo(Tracking &tracking) const;
+  void AddMeasurement(double timestamp, const Eigen::Vector2d &uv_dist, const Eigen::Vector3d &bearing);
+  bool EmptyMeasurements() const;
+  bool GetMeasurement(double timestamp, TrackingMeasurement &measurement) const;
+  bool RemoveOlderMeasurementsAndCheckEmpty(const double timestamp);
 
   std::vector<double> landmark_timestamps_;
   std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d>> landmark_uvs_;
@@ -31,12 +43,13 @@ public:
   bool freeze_flag_{false};
   bool has_landmark_{false};
   int landmark_nums_{0};
-  void UpdateLandmarkByOdom(const int idx, const double weight, const Eigen::Vector3d &hit_pw, OctoTree *hit_octo);
+  void UpdateLandmarkByOdom(const TrackingMeasurement &measurement, const double weight, const Eigen::Vector3d &hit_pw, OctoTree *hit_octo);
   bool GetVisualFactorByOdom(const std::vector<double> &timestamps, 
     Eigen::Vector3d &pw, 
     std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> &bearings,
     std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d>> &uvs,
     double &coeff);
+  bool GetLandmarkObservationByOdom(double timestamp, Eigen::Vector3d &pw, TrackingMeasurement &measurement) const;
 
   std::vector<double> landmark_timestamps_mid_;
   std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d>> landmark_uvs_mid_;
@@ -48,13 +61,15 @@ public:
   bool freeze_flag_mid_{false};
   bool has_landmark_mid_{false};
   int landmark_nums_mid_{0};
-  void UpdateLandmarkByLocalBA(const int idx, const double weight, const Eigen::Vector3d &hit_pw, OctoTree *hit_octo);
+  void UpdateLandmarkByLocalBA(const TrackingMeasurement &measurement, const double weight, const Eigen::Vector3d &hit_pw, OctoTree *hit_octo);
   bool GetVisualFactorByLocalBA(const std::vector<double> &timestamps, 
     Eigen::Vector3d &pw, 
     std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> &bearings,
     std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d>> &uvs,
     double &coeff);
+  size_t GetId() const;
 private:
+  mutable std::mutex mtx_;
 
 public:
   static int landmark_freeze_num_;

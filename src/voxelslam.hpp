@@ -15,6 +15,7 @@
 #include <Eigen/SparseQR>
 
 #include "tracker.h"
+#include <atomic>
 #include <random> 
 #include <yaml-cpp/yaml.h>
 
@@ -63,6 +64,7 @@ void pub_pl_func(T &pl, RosCloudPublisher &pub)
 }
 
 mutex mBuf;
+mutex mLog;
 Features feat;
 deque<RosImuPtr> imu_buf;
 deque<pcl::PointCloud<PointType>::Ptr> pcl_buf;
@@ -84,7 +86,7 @@ std::vector<double> plane_density;
 double scale_xy_{1.};
 double scale_z_{1.};
 
-double imu_last_time = -1;
+std::atomic<double> imu_last_time{-1.};
 int point_notime = 0;
 double last_pcl_time = -1;
 std::atomic<double> last_img_time{-1.};
@@ -101,6 +103,23 @@ int sync_mode{0};
 bool img_enable{true};
 int img_ds_ratio{1};
 
+inline void log_time_cost_total_row(
+  const std::string &name,
+  double total_time_ms,
+  const std::chrono::high_resolution_clock::time_point &start,
+  const std::chrono::high_resolution_clock::time_point &end,
+  const std::string &spin_once,
+  const std::string &stamp)
+{
+  std::lock_guard<std::mutex> lock(mLog);
+  time_cost_total_ << name << "," << total_time_ms
+                   << "," << std::to_string(std::chrono::duration<double>(start.time_since_epoch()).count())
+                   << "," << std::to_string(std::chrono::duration<double>(end.time_since_epoch()).count())
+                   << "," << spin_once
+                   << "," << stamp
+                   << std::endl;
+}
+
 void imu_handler(const RosImuConstPtr &msg_in)
 {
   static int flag = 1;
@@ -112,10 +131,9 @@ void imu_handler(const RosImuConstPtr &msg_in)
 
   RosImuPtr msg(new RosImu(*msg_in));
 
-  mBuf.lock();
-  imu_last_time = ROS_TIMESTAMP_TO_SEC(msg->header.stamp);
+  std::lock_guard<std::mutex> lock(mBuf);
+  imu_last_time.store(ROS_TIMESTAMP_TO_SEC(msg->header.stamp), std::memory_order_relaxed);
   imu_buf.push_back(msg);
-  mBuf.unlock();
 }
 
 void pcl_handler(const RosCloudConstPtr &msg)
@@ -140,18 +158,16 @@ void pcl_handler(const RosCloudConstPtr &msg)
   while(pl_ptr->back().curvature > 0.11)
     pl_ptr->points.pop_back();
 
-  mBuf.lock();
-  time_buf.push_back(t0);
-  pcl_buf.push_back(pl_ptr);
-  mBuf.unlock();
+  {
+    std::lock_guard<std::mutex> lock(mBuf);
+    time_buf.push_back(t0);
+    pcl_buf.push_back(pl_ptr);
+  }
 
   auto end = std::chrono::high_resolution_clock::now();
-  time_cost_total_ << "pcl_handler," << (std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()*1e-3)
-          << "," << std::to_string(std::chrono::duration<double>(start.time_since_epoch()).count())
-          << "," << std::to_string(std::chrono::duration<double>(end.time_since_epoch()).count())
-          << ",,"
-          << std::to_string(t0)
-          << std::endl;
+  log_time_cost_total_row("pcl_handler",
+    std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()*1e-3,
+    start, end, "", std::to_string(t0));
 }
 
 void monocular_handler(const RosImageConstPtr &msg) 
@@ -167,10 +183,9 @@ void monocular_handler(const RosImageConstPtr &msg)
   
   if(0 == sync_mode || 0 == cnt % img_ds_ratio)
   {
-    mBuf.lock();
+    std::lock_guard<std::mutex> lock(mBuf);
     img_time_buf.push_back(cam_data.timestamp);
     img_buf.push_back(bgr);
-    mBuf.unlock();
   }
 
   cv::Mat gray;
@@ -181,12 +196,9 @@ void monocular_handler(const RosImageConstPtr &msg)
   tracker_ptr->TrackNewFrame(cam_data);
   last_img_time = cam_data.timestamp;
   auto end = std::chrono::high_resolution_clock::now();
-  time_cost_total_ << "monocular_handler," << (std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()*1e-3)
-          << "," << std::to_string(std::chrono::duration<double>(start.time_since_epoch()).count())
-          << "," << std::to_string(std::chrono::duration<double>(end.time_since_epoch()).count())
-          << ",,"
-          << std::to_string(cam_data.timestamp)
-          << std::endl;
+  log_time_cost_total_row("monocular_handler",
+    std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()*1e-3,
+    start, end, "", std::to_string(cam_data.timestamp));
 }
 
 void monocular_compressed_handler(const RosCompressedImageConstPtr &msg) 
@@ -202,10 +214,9 @@ void monocular_compressed_handler(const RosCompressedImageConstPtr &msg)
   
   if(0 == sync_mode || 0 == cnt % img_ds_ratio)
   {
-    mBuf.lock();
+    std::lock_guard<std::mutex> lock(mBuf);
     img_time_buf.push_back(cam_data.timestamp);
     img_buf.push_back(bgr);
-    mBuf.unlock();
   }
 
   cv::Mat gray;
@@ -216,12 +227,9 @@ void monocular_compressed_handler(const RosCompressedImageConstPtr &msg)
   tracker_ptr->TrackNewFrame(cam_data);
   last_img_time = cam_data.timestamp;
   auto end = std::chrono::high_resolution_clock::now();
-  time_cost_total_ << "monocular_handler," << (std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()*1e-3)
-          << "," << std::to_string(std::chrono::duration<double>(start.time_since_epoch()).count())
-          << "," << std::to_string(std::chrono::duration<double>(end.time_since_epoch()).count())
-          << ",,"
-          << std::to_string(cam_data.timestamp)
-          << std::endl;
+  log_time_cost_total_row("monocular_handler",
+    std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()*1e-3,
+    start, end, "", std::to_string(cam_data.timestamp));
 }
 
 bool sync_packages_new(pcl::PointCloud<PointType>::Ptr &pl_ptr, std::deque<RosImuPtr> &imus, IMUEKF &p_imu)
@@ -232,23 +240,22 @@ bool sync_packages_new(pcl::PointCloud<PointType>::Ptr &pl_ptr, std::deque<RosIm
   {
     if(!img_ready)
     {
-      if(img_time_buf.empty()) return false;
-      if(last_pcl_time < 0)
       {
-        mBuf.lock();
+        std::lock_guard<std::mutex> lock(mBuf);
+        if(img_time_buf.empty()) return false;
+        if(last_pcl_time < 0)
+        {
+          last_pcl_time = img_time_buf.front();
+          img_time_buf.pop_front();
+          img_buf.pop_front();
+          return false;
+        }
+        p_imu.pcl_beg_time = last_pcl_time;
         last_pcl_time = img_time_buf.front();
+        p_imu.img_match = img_buf.front();
         img_time_buf.pop_front();
         img_buf.pop_front();
-        mBuf.unlock();
-        return false;
       }
-      p_imu.pcl_beg_time = last_pcl_time;
-      mBuf.lock();
-      last_pcl_time = img_time_buf.front();
-      p_imu.img_match = img_buf.front();
-      img_time_buf.pop_front();
-      img_buf.pop_front();
-      mBuf.unlock();
       p_imu.pcl_end_time = last_pcl_time;
       p_imu.img_match_time = last_pcl_time;
       p_imu.img_match_status = 1;
@@ -258,18 +265,21 @@ bool sync_packages_new(pcl::PointCloud<PointType>::Ptr &pl_ptr, std::deque<RosIm
     }
     if(!pl_ready)
     {
-      if(pcl_buf.empty()) return false;
-      mBuf.lock();
-      double point_begin_time = time_buf[0];
-      double point_end_time = time_buf.back() + pcl_buf.back()->back().curvature;
-      mBuf.unlock();
-      if(point_begin_time >= p_imu.pcl_end_time)
+      double point_begin_time = 0;
+      double point_end_time = 0;
+      {
+        std::lock_guard<std::mutex> lock(mBuf);
+        if(pcl_buf.empty()) return false;
+        point_begin_time = time_buf.front();
+        point_end_time = time_buf.back() + pcl_buf.back()->back().curvature;
+      }
+      constexpr double kMaxStartGap = 10e-3;
+      if(point_begin_time > p_imu.pcl_beg_time + kMaxStartGap)
       {
         img_ready = false;
-        last_pcl_time = p_imu.pcl_beg_time;
         std::cout << "Reset img_ready due to mismatch time range!!!"
         << " p_imu.pcl_beg_time:" << std::to_string(p_imu.pcl_beg_time) << ", p_imu.pcl_end_time:" << std::to_string(p_imu.pcl_end_time)
-        << ", point_begin_time:" << std::to_string(point_begin_time) << ", point_end_time:" << std::to_string(point_end_time) 
+        << ", point_begin_time:" << std::to_string(point_begin_time) << ", point_end_time:" << std::to_string(point_end_time)
         << std::endl;
         return false;
       }
@@ -277,79 +287,78 @@ bool sync_packages_new(pcl::PointCloud<PointType>::Ptr &pl_ptr, std::deque<RosIm
       {
         return false;
       }
-      mBuf.lock();
-
-      std::cout << "Match img-lidar ok!!!"
-        << " p_imu.pcl_beg_time:" << std::to_string(p_imu.pcl_beg_time) << ", p_imu.pcl_end_time:" << std::to_string(p_imu.pcl_end_time)
-        << ", point_begin_time:" << std::to_string(point_begin_time) << ", point_end_time:" << std::to_string(point_end_time) 
-        << std::endl;
-      pl_ptr->clear();
-      int drop_num{0};
-      for(int i=0; i<time_buf.size(); i++)
       {
-        pcl::PointCloud<PointType>::Ptr cloud_cur = pcl_buf[i];
-        double time_cur = time_buf[i];
-        int j=0;
-        for(; j<cloud_cur->size(); j++)
+        std::lock_guard<std::mutex> lock(mBuf);
+        std::cout << "Match img-lidar ok!!!"
+          << " p_imu.pcl_beg_time:" << std::to_string(p_imu.pcl_beg_time) << ", p_imu.pcl_end_time:" << std::to_string(p_imu.pcl_end_time)
+          << ", point_begin_time:" << std::to_string(point_begin_time) << ", point_end_time:" << std::to_string(point_end_time)
+          << std::endl;
+        pl_ptr->clear();
+        int drop_num{0};
+        for(int i=0; i<static_cast<int>(time_buf.size()); i++)
         {
-          double time_point = time_cur + cloud_cur->points[j].curvature;
-          if(time_point <= p_imu.pcl_beg_time)
+          pcl::PointCloud<PointType>::Ptr cloud_cur = pcl_buf[i];
+          double time_cur = time_buf[i];
+          int j=0;
+          for(; j<static_cast<int>(cloud_cur->size()); j++)
           {
-            continue;
+            double time_point = time_cur + cloud_cur->points[j].curvature;
+            if(time_point <= p_imu.pcl_beg_time)
+            {
+              continue;
+            }
+            else if(time_point <= p_imu.pcl_end_time)
+            {
+              pl_ptr->points.push_back(cloud_cur->points[j]);
+              pl_ptr->points.back().curvature = time_point - p_imu.pcl_beg_time;
+            }
+            else
+            {
+              break;
+            }
           }
-          else if(time_point <= p_imu.pcl_end_time)
+          if(static_cast<int>(cloud_cur->size()) == j)
           {
-            pl_ptr->points.push_back(cloud_cur->points[j]);
-            pl_ptr->points.back().curvature = time_point - p_imu.pcl_beg_time;
+            drop_num++;
+            continue;
           }
           else
           {
             break;
           }
         }
-        if(cloud_cur->size() == j)
+        std::cout << "drop_num:" << drop_num << std::endl;
+        if(pl_ptr->size()<100)
         {
-          drop_num++;
-          continue;
+          img_ready = false;
+          std::cout << "Reset img_ready due to too few points!!!"
+          << " p_imu.pcl_beg_time:" << std::to_string(p_imu.pcl_beg_time) << ", p_imu.pcl_end_time:" << std::to_string(p_imu.pcl_end_time)
+          << ", point_begin_time:" << std::to_string(point_begin_time) << ", point_end_time:" << std::to_string(point_end_time)
+          << std::endl;
+          return false;
         }
-        else
+        while(drop_num>0)
         {
-          break;
+          pcl_buf.pop_front();
+          time_buf.pop_front();
+          drop_num--;
         }
-      }
-      std::cout << "drop_num:" << drop_num << std::endl;
-      if(pl_ptr->size()<100)
-      {
-        img_ready = false;
-        last_pcl_time = p_imu.pcl_beg_time;
-        std::cout << "Reset img_ready due to too few points!!!"
-        << " p_imu.pcl_beg_time:" << std::to_string(p_imu.pcl_beg_time) << ", p_imu.pcl_end_time:" << std::to_string(p_imu.pcl_end_time)
-        << ", point_begin_time:" << std::to_string(point_begin_time) << ", point_end_time:" << std::to_string(point_end_time) 
-        << std::endl;
-        mBuf.unlock();
-        return false;
-      }
-      while(drop_num>0)
-      {
-        pcl_buf.pop_front(); 
-        time_buf.pop_front();
-        drop_num--;
       }
       pl_ready = true;
-      mBuf.unlock();
     }
   }
   else
   {
     if(!pl_ready)
     {
-      if(pcl_buf.empty()) return false;
-
-      mBuf.lock();
-      pl_ptr = pcl_buf.front();
-      p_imu.pcl_beg_time = time_buf.front();
-      pcl_buf.pop_front(); time_buf.pop_front();
-      mBuf.unlock();
+      {
+        std::lock_guard<std::mutex> lock(mBuf);
+        if(pcl_buf.empty()) return false;
+        pl_ptr = pcl_buf.front();
+        p_imu.pcl_beg_time = time_buf.front();
+        pcl_buf.pop_front();
+        time_buf.pop_front();
+      }
 
       p_imu.pcl_end_time = p_imu.pcl_beg_time + pl_ptr->back().curvature;
       p_imu.img_match_status = 0;
@@ -374,21 +383,18 @@ bool sync_packages_new(pcl::PointCloud<PointType>::Ptr &pl_ptr, std::deque<RosIm
     }
   }
 
-  if(!pl_ready || imu_last_time <= p_imu.pcl_end_time) return false;
-  mBuf.lock();
-  double imu_time = ROS_TIMESTAMP_TO_SEC(imu_buf.front()->header.stamp);
-  while((!imu_buf.empty()) && (imu_time < p_imu.pcl_end_time)) 
+  if(!pl_ready || imu_last_time.load(std::memory_order_relaxed) <= p_imu.pcl_end_time) return false;
   {
-    imu_time = ROS_TIMESTAMP_TO_SEC(imu_buf.front()->header.stamp);
-    if(imu_time > p_imu.pcl_end_time) break;
-    imus.push_back(imu_buf.front());
-    imu_buf.pop_front();
-  }
-  mBuf.unlock();
-
-  if(imu_buf.empty())
-  {
-    printf("imu buf empty\n"); exit(0);
+    std::lock_guard<std::mutex> lock(mBuf);
+    if(imu_buf.empty()) return false;
+    double imu_time = ROS_TIMESTAMP_TO_SEC(imu_buf.front()->header.stamp);
+    while((!imu_buf.empty()) && (imu_time < p_imu.pcl_end_time))
+    {
+      imu_time = ROS_TIMESTAMP_TO_SEC(imu_buf.front()->header.stamp);
+      if(imu_time > p_imu.pcl_end_time) break;
+      imus.push_back(imu_buf.front());
+      imu_buf.pop_front();
+    }
   }
 
   pl_ready = false;
@@ -406,13 +412,14 @@ bool sync_packages(pcl::PointCloud<PointType>::Ptr &pl_ptr, std::deque<RosImuPtr
 
   if(!pl_ready)
   {
-    if(pcl_buf.empty()) return false;
-
-    mBuf.lock();
-    pl_ptr = pcl_buf.front();
-    p_imu.pcl_beg_time = time_buf.front();
-    pcl_buf.pop_front(); time_buf.pop_front();
-    mBuf.unlock();
+    {
+      std::lock_guard<std::mutex> lock(mBuf);
+      if(pcl_buf.empty()) return false;
+      pl_ptr = pcl_buf.front();
+      p_imu.pcl_beg_time = time_buf.front();
+      pcl_buf.pop_front();
+      time_buf.pop_front();
+    }
 
     p_imu.pcl_end_time = p_imu.pcl_beg_time + pl_ptr->back().curvature;
     p_imu.img_match_status = 0;
@@ -433,70 +440,76 @@ bool sync_packages(pcl::PointCloud<PointType>::Ptr &pl_ptr, std::deque<RosImuPtr
     pl_ready = true;
   }
 
-  if(!pl_ready || imu_last_time <= p_imu.pcl_end_time) return false;
-  if(img_enable && img_time_buf.size()>1 && 0==p_imu.img_match_status)
+  if(!pl_ready || imu_last_time.load(std::memory_order_relaxed) <= p_imu.pcl_end_time) return false;
+
+  size_t img_queue_size = 0;
+  if(img_enable)
+  {
+    std::lock_guard<std::mutex> lock(mBuf);
+    img_queue_size = img_time_buf.size();
+  }
+
+  if(img_enable && img_queue_size > 1 && 0==p_imu.img_match_status)
   {
     p_imu.img_match_status = -1;
-    mBuf.lock();
-    for(int i=img_time_buf.size()-2; i>=0; i--)
     {
-      if(img_time_buf[i]<p_imu.pcl_end_time)
+      std::lock_guard<std::mutex> lock(mBuf);
+      for(int i=static_cast<int>(img_time_buf.size())-2; i>=0; i--)
       {
-        double dt = img_time_buf[i+1] - p_imu.pcl_end_time;
-        if(dt>=0)
+        if(img_time_buf[i]<p_imu.pcl_end_time)
         {
-          if(dt<35e-3)
+          double dt = img_time_buf[i+1] - p_imu.pcl_end_time;
+          if(dt>=0)
           {
-            p_imu.img_match_status = 1;
-            std::cout << "[1] dt:" << dt
-              << ", img_match_time:" << std::to_string(img_time_buf[i+1]) 
-              << ", pcl_end_time:" << std::to_string(p_imu.pcl_end_time) 
-              << std::endl;
-            p_imu.img_match_time = img_time_buf[i+1];
-            p_imu.img_match = img_buf[i+1];
-            p_imu.pcl_end_time = p_imu.img_match_time;
+            if(dt<35e-3)
+            {
+              p_imu.img_match_status = 1;
+              std::cout << "[1] dt:" << dt
+                << ", img_match_time:" << std::to_string(img_time_buf[i+1])
+                << ", pcl_end_time:" << std::to_string(p_imu.pcl_end_time)
+                << std::endl;
+              p_imu.img_match_time = img_time_buf[i+1];
+              p_imu.img_match = img_buf[i+1];
+              p_imu.pcl_end_time = p_imu.img_match_time;
+            }
+            else
+            {
+              p_imu.img_match_status = -1;
+              p_imu.img_match = cv::Mat();
+              std::cout << "[-1] dt:" << dt
+                << ", img_match_time:" << std::to_string(img_time_buf[i+1])
+                << ", pcl_end_time:" << std::to_string(p_imu.pcl_end_time)
+                << std::endl;
+            }
           }
           else
           {
-            p_imu.img_match_status = -1;
-            p_imu.img_match = cv::Mat();
-            std::cout << "[-1] dt:" << dt
-              << ", img_match_time:" << std::to_string(img_time_buf[i+1]) 
-              << ", pcl_end_time:" << std::to_string(p_imu.pcl_end_time) 
-              << std::endl;
+            p_imu.img_match_status = 0;
           }
+          break;
         }
-        else
-        {
-          p_imu.img_match_status = 0;
-        }
-        break;
       }
-    }  
-    mBuf.unlock();
+    }
     return false;
   }
-  if(0==p_imu.img_match_status && img_time_buf.size()<=1)
+  if(0==p_imu.img_match_status && img_queue_size <= 1)
   {
     p_imu.img_match_status = -2;
     p_imu.img_match = cv::Mat();
     std::cout << "[-2] fail to match..." << std::endl;
   }
 
-  mBuf.lock();
-  double imu_time = ROS_TIMESTAMP_TO_SEC(imu_buf.front()->header.stamp);
-  while((!imu_buf.empty()) && (imu_time < p_imu.pcl_end_time)) 
   {
-    imu_time = ROS_TIMESTAMP_TO_SEC(imu_buf.front()->header.stamp);
-    if(imu_time > p_imu.pcl_end_time) break;
-    imus.push_back(imu_buf.front());
-    imu_buf.pop_front();
-  }
-  mBuf.unlock();
-
-  if(imu_buf.empty())
-  {
-    printf("imu buf empty\n"); exit(0);
+    std::lock_guard<std::mutex> lock(mBuf);
+    if(imu_buf.empty()) return false;
+    double imu_time = ROS_TIMESTAMP_TO_SEC(imu_buf.front()->header.stamp);
+    while((!imu_buf.empty()) && (imu_time < p_imu.pcl_end_time))
+    {
+      imu_time = ROS_TIMESTAMP_TO_SEC(imu_buf.front()->header.stamp);
+      if(imu_time > p_imu.pcl_end_time) break;
+      imus.push_back(imu_buf.front());
+      imu_buf.pop_front();
+    }
   }
 
   pl_ready = false;
@@ -677,28 +690,16 @@ void UpdateLandmarkByOdom(std::unordered_map<VOXEL_LOC, OctoTree*> &map,
   Eigen::Vector3d orig = pos_cam_in_world;
   for(auto &tracking_ptr: tracking_ptrs)
   {
-    int idx_landmark{-1};
-    for(int i=tracking_ptr->timestamps_.size()-1; i>=0; i--)
+    slam_cam::TrackingMeasurement measurement;
+    if(tracking_ptr->GetMeasurement(timestamp, measurement))
     {
-      if(timestamp == tracking_ptr->timestamps_[i])
-      {
-        idx_landmark = i;
-        break;
-      }
-      if(timestamp > tracking_ptr->timestamps_[i])
-      {
-        break;
-      }
-    }
-    if(idx_landmark >= 0)
-    {
-      Eigen::Vector3d dir = rot_cam_to_world * tracking_ptr->bearings_[idx_landmark];
-      double weight = landmark_use_dist_weight ? camera_ptr->GetPixelWeight(tracking_ptr->uvs_[idx_landmark]) : 1.; 
+      Eigen::Vector3d dir = rot_cam_to_world * measurement.bearing;
+      double weight = landmark_use_dist_weight ? camera_ptr->GetPixelWeight(measurement.uv) : 1.;
       Eigen::Vector3d hit_pw{Eigen::Vector3d::Zero()};
       OctoTree* hit_octo(nullptr);
       if(adaptive_range)
       {
-        Eigen::Vector2d uv_dist = tracking_ptr->uvs_[idx_landmark];
+        Eigen::Vector2d uv_dist = measurement.uv;
         float min_range = 10000.f;
         float max_range = 0.f;
         for(int v=uv_dist[1]-radius; v<=uv_dist[1]+radius; v++)
@@ -720,7 +721,7 @@ void UpdateLandmarkByOdom(std::unordered_map<VOXEL_LOC, OctoTree*> &map,
           max_range = max_range_ref<0. ? max_range : max_range_ref;
           if(weight>0. && RayTracking(map, orig, dir, voxel_size, min_range, max_range, ray_tracking_all_map, hit_pw, hit_octo))
           {
-            tracking_ptr->UpdateLandmarkByOdom(idx_landmark, weight, hit_pw, hit_octo);
+            tracking_ptr->UpdateLandmarkByOdom(measurement, weight, hit_pw, hit_octo);
           }
         }
       }
@@ -728,7 +729,7 @@ void UpdateLandmarkByOdom(std::unordered_map<VOXEL_LOC, OctoTree*> &map,
       {
         if(weight>0. && RayTracking(map, orig, dir, voxel_size, min_range_ref, max_range_ref, ray_tracking_all_map, hit_pw, hit_octo))
         {
-          tracking_ptr->UpdateLandmarkByOdom(idx_landmark, weight, hit_pw, hit_octo);
+          tracking_ptr->UpdateLandmarkByOdom(measurement, weight, hit_pw, hit_octo);
         }
       }
     }
@@ -746,28 +747,16 @@ void UpdateLandmarkByLocalBA(std::unordered_map<VOXEL_LOC, OctoTree*> &map,
   Eigen::Vector3d orig = pos_cam_in_world;
   for(auto &tracking_ptr: tracking_ptrs)
   {
-    int idx_landmark{-1};
-    for(int i=tracking_ptr->timestamps_.size()-1; i>=0; i--)
+    slam_cam::TrackingMeasurement measurement;
+    if(tracking_ptr->GetMeasurement(timestamp, measurement))
     {
-      if(timestamp == tracking_ptr->timestamps_[i])
-      {
-        idx_landmark = i;
-        break;
-      }
-      if(timestamp > tracking_ptr->timestamps_[i])
-      {
-        break;
-      }
-    }
-    if(idx_landmark >= 0)
-    {
-      Eigen::Vector3d dir = rot_cam_to_world * tracking_ptr->bearings_[idx_landmark];
-      double weight = landmark_use_dist_weight ? camera_ptr->GetPixelWeight(tracking_ptr->uvs_[idx_landmark]) : 1.; 
+      Eigen::Vector3d dir = rot_cam_to_world * measurement.bearing;
+      double weight = landmark_use_dist_weight ? camera_ptr->GetPixelWeight(measurement.uv) : 1.;
       Eigen::Vector3d hit_pw;
       OctoTree* hit_octo;
       if(adaptive_range)
       {
-        Eigen::Vector2d uv_dist = tracking_ptr->uvs_[idx_landmark];
+        Eigen::Vector2d uv_dist = measurement.uv;
         float min_range = 10000.f;
         float max_range = 0.f;
         for(int v=uv_dist[1]-radius; v<=uv_dist[1]+radius; v++)
@@ -789,7 +778,7 @@ void UpdateLandmarkByLocalBA(std::unordered_map<VOXEL_LOC, OctoTree*> &map,
           max_range = max_range_ref<0. ? max_range : max_range_ref;
           if(weight>0. && RayTracking(map, orig, dir, voxel_size, min_range, max_range, ray_tracking_all_map, hit_pw, hit_octo))
           {
-            tracking_ptr->UpdateLandmarkByLocalBA(idx_landmark, weight, hit_pw, hit_octo);
+            tracking_ptr->UpdateLandmarkByLocalBA(measurement, weight, hit_pw, hit_octo);
           }
         }
       }
@@ -797,7 +786,7 @@ void UpdateLandmarkByLocalBA(std::unordered_map<VOXEL_LOC, OctoTree*> &map,
       {
         if(weight>0. && RayTracking(map, orig, dir, voxel_size, min_range_ref, max_range_ref, ray_tracking_all_map, hit_pw, hit_octo))
         {
-          tracking_ptr->UpdateLandmarkByLocalBA(idx_landmark, weight, hit_pw, hit_octo);
+          tracking_ptr->UpdateLandmarkByLocalBA(measurement, weight, hit_pw, hit_octo);
         }
       }
     }
@@ -823,7 +812,7 @@ void GetVisualFactorByOdom(std::vector<std::shared_ptr<slam_cam::Tracking>> &tra
   {
     if(tracking_ptr->GetVisualFactorByOdom(timestamp_list, pw, bearings, uvs, coeff))
     {
-      visual_factor.push_feat(pw, bearings, uvs, coeff, tracking_ptr->id_);
+      visual_factor.push_feat(pw, bearings, uvs, coeff, tracking_ptr->GetId());
     }
   }
 }
@@ -847,7 +836,7 @@ void GetVisualFactorByLocalBA(std::vector<std::shared_ptr<slam_cam::Tracking>> &
   {
     if(tracking_ptr->GetVisualFactorByLocalBA(timestamp_list, pw, bearings, uvs, coeff))
     {
-      visual_factor.push_feat(pw, bearings, uvs, coeff, tracking_ptr->id_);
+      visual_factor.push_feat(pw, bearings, uvs, coeff, tracking_ptr->GetId());
     }
   }
 }
@@ -860,18 +849,12 @@ void GetVisualFactorByOdom(std::vector<std::shared_ptr<slam_cam::Tracking>> &tra
   id_bearing_uvs.clear();
   for(auto &tracking_ptr: tracking_ptrs)
   {
-    if(tracking_ptr->has_landmark_)
+    slam_cam::TrackingMeasurement measurement;
+    Eigen::Vector3d pw;
+    if(tracking_ptr->GetLandmarkObservationByOdom(timestamp, pw, measurement))
     {
-      Eigen::Vector3d pw = tracking_ptr->landmark_pw_;
-      for(int j=tracking_ptr->timestamps_.size()-1; j>=0; j--)
-      {
-        if(timestamp == tracking_ptr->timestamps_[j])
-        {
-          id_pw_map[tracking_ptr->id_] = pw;
-          id_bearing_uvs.emplace_back(std::make_pair(tracking_ptr->id_, std::make_pair(tracking_ptr->bearings_[j], tracking_ptr->uvs_[j])));
-          break;
-        }
-      }
+      id_pw_map[tracking_ptr->GetId()] = pw;
+      id_bearing_uvs.emplace_back(std::make_pair(tracking_ptr->GetId(), std::make_pair(measurement.bearing, measurement.uv)));
     }
   }
 }
