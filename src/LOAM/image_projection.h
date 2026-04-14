@@ -242,7 +242,8 @@ class ImageProjection {
   void projectPointCloud() {
     // range image projection
     float verticalAngle, horizonAngle, range;
-    size_t rowIdn, columnIdn, index, cloudSize;
+    int rowIdn, columnIdn;
+    size_t index, cloudSize;
     PointType thisPoint;
 
     double max_yaw = -1000;
@@ -265,24 +266,25 @@ class ImageProjection {
       verticalAngle = atan2(thisPoint.z, sqrt(x2_y2)) * R2D;
       min_pitch = verticalAngle < min_pitch ? verticalAngle : min_pitch;
       max_pitch = verticalAngle > max_pitch ? verticalAngle : max_pitch;
-      rowIdn = (verticalAngle + ang_bottom) / ang_res_y;
+      rowIdn = static_cast<int>((verticalAngle + ang_bottom) / ang_res_y);
       if (rowIdn < 0 || rowIdn >= N_SCAN) {
         continue;
       }
-      max_row = rowIdn > max_row ? static_cast<int>(rowIdn) : max_row;
-      min_row = rowIdn < min_row ? static_cast<int>(rowIdn) : min_row;
+      max_row = rowIdn > max_row ? rowIdn : max_row;
+      min_row = rowIdn < min_row ? rowIdn : min_row;
 
       // columnIdn
       horizonAngle = atan2(thisPoint.x, thisPoint.y) * R2D;
       min_yaw = horizonAngle < min_yaw ? horizonAngle : min_yaw;
       max_yaw = horizonAngle > max_yaw ? horizonAngle : max_yaw;
-      columnIdn = -round((horizonAngle - 90.0) / ang_res_x) + Horizon_SCAN / 2;
+      columnIdn = static_cast<int>(
+          -std::round((horizonAngle - 90.0) / ang_res_x) + Horizon_SCAN / 2.0);
       if (columnIdn < column_drop_num ||
           columnIdn >= Horizon_SCAN - column_drop_num) {
         continue;
       }
-      max_col = columnIdn > max_col ? static_cast<int>(columnIdn) : max_col;
-      min_col = columnIdn < min_col ? static_cast<int>(columnIdn) : min_col;
+      max_col = columnIdn > max_col ? columnIdn : max_col;
+      min_col = columnIdn < min_col ? columnIdn : min_col;
 
       // range
       range = sqrt(x2_y2 + thisPoint.z * thisPoint.z);
@@ -297,7 +299,7 @@ class ImageProjection {
       thisPoint.normal_y = columnIdn;
       thisPoint.normal_z = range;
       thisPoint.curvature = lidarCloud->points[i].curvature;
-      index = columnIdn + rowIdn * Horizon_SCAN;
+      index = static_cast<size_t>(columnIdn + rowIdn * Horizon_SCAN);
       fullCloudIndex->points[index] = thisPoint;
       fullCloudRange->points[index] = thisPoint;
       fullCloudRange->points[index].intensity = range;

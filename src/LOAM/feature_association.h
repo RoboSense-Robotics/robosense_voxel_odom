@@ -48,8 +48,12 @@ class FeatureAssociation {
       FA_res.segmentedCloud = *segmentedCloud;
       return FA_res;
     }
+    std::cout << "[ Feature association ] prepare ok, cloudSize: "
+              << cloudSize << std::endl;
     calculateSmoothness();
+    std::cout << "[ Feature association ] smoothness ok" << std::endl;
     markOccludedPoints();
+    std::cout << "[ Feature association ] boundary classification ok" << std::endl;
     FA_res.segmentedCloud = *segmentedCloud;
     return FA_res;
   }
@@ -111,6 +115,18 @@ class FeatureAssociation {
   static constexpr int kNeighborStateDroppedScanEdge = -19;
 
  private:
+  inline bool IsValidGridIndex(int row_idx, int col_idx) const {
+    return row_idx >= 0 && row_idx < N_SCAN && col_idx >= 0 &&
+           col_idx < Horizon_SCAN;
+  }
+
+  inline bool HasFullNeighborhood(int row_idx, int col_idx, int row_radius,
+                                  int col_radius) const {
+    return row_idx - row_radius >= 0 && row_idx + row_radius < N_SCAN &&
+           col_idx - col_radius >= 0 &&
+           col_idx + col_radius < Horizon_SCAN;
+  }
+
    void loadParams(const HardWareParameter &HW_param,
                    const NoiseFilterParameter &NF_param) {
      N_SCAN = HW_param.N_SCAN;
@@ -176,8 +192,7 @@ class FeatureAssociation {
     for (int i = 0; i < iter_upper; ++i) {
       const int idx_row = static_cast<int>(segInfo.segmentedCloudRowInd[i]);
       const int idx_col = static_cast<int>(segInfo.segmentedCloudColInd[i]);
-      if (idx_row < 0 || idx_row >= N_SCAN || idx_col < 0 ||
-          idx_col >= Horizon_SCAN) {
+      if (!IsValidGridIndex(idx_row, idx_col)) {
         continue;
       }
       index_map(idx_row, idx_col) = i;
@@ -198,13 +213,12 @@ class FeatureAssociation {
 
       row = segInfo.segmentedCloudRowInd[i];
       col = segInfo.segmentedCloudColInd[i];
-      if (row < 0 || row >= N_SCAN || col < 0 || col >= Horizon_SCAN) {
+      if (!IsValidGridIndex(row, col)) {
         cloud_abs_range_diff[i] = kInvalidCurvature;
         segmentedCloud->points[i].curvature = cloud_abs_range_diff[i];
         continue;
       }
-      if (row + row_used_num >= N_SCAN || row - row_used_num < 0 ||
-          col + col_used_num >= Horizon_SCAN || col - col_used_num < 0) {
+      if (!HasFullNeighborhood(row, col, row_used_num, col_used_num)) {
         neighbor_picked_mat.at<char>(row, col) = kNeighborStateRoiEdge;
         cloud_abs_range_diff[i] = kInvalidCurvature;
         segmentedCloud->points[i].curvature = cloud_abs_range_diff[i];
@@ -222,11 +236,18 @@ class FeatureAssociation {
       // 行列平均深度差
       double mean_range_dif = 0;
       int valid_range_cnt = 0;
-      for (int j = -row_used_num; j < row_used_num; ++j) {
-        for (int k = -col_used_num; k < col_used_num; ++k) {
-          if (j == 0 && k == 0 || rm.at<float>(row - j, col - k) > max_valid_range)
+      for (int j = -row_used_num; j <= row_used_num; ++j) {
+        for (int k = -col_used_num; k <= col_used_num; ++k) {
+          if (j == 0 && k == 0)
             continue;
-          mean_range_dif += center_r - rm.at<float>(row - j, col - k);
+          const int neighbor_row = row - j;
+          const int neighbor_col = col - k;
+          if (!IsValidGridIndex(neighbor_row, neighbor_col))
+            continue;
+          const float neighbor_r = rm.at<float>(neighbor_row, neighbor_col);
+          if (!std::isfinite(neighbor_r) || neighbor_r > max_valid_range)
+            continue;
+          mean_range_dif += center_r - neighbor_r;
           ++valid_range_cnt;
         }
       }
@@ -278,7 +299,7 @@ class FeatureAssociation {
     for (int i = iter_lower; i < iter_upper ; ++i) {
       row = segInfo.segmentedCloudRowInd[i];
       col = segInfo.segmentedCloudColInd[i];
-      if (row < 0 || row >= N_SCAN || col < 0 || col >= Horizon_SCAN) {
+      if (!IsValidGridIndex(row, col)) {
         segmentedCloud->points[i].intensity = kPointLabelDroppedScanEdge;
         continue;
       }
@@ -288,7 +309,8 @@ class FeatureAssociation {
 
       // Points at the ROI edge do not have a full neighborhood window.
       // Keep them eligible for odometry, but skip boundary classification.
-      if (picked_state == kNeighborStateRoiEdge) {
+      if (picked_state == kNeighborStateRoiEdge ||
+          !HasFullNeighborhood(row, col, row_used_num, col_used_num)) {
         ++skipped_roi_edge_num;
         continue;
       }
@@ -315,11 +337,16 @@ class FeatureAssociation {
       ROI_rm.setTo(0);
       d_ROI_rm.setTo(0);
       near_d_ROI_rm.setTo(max_valid_range);
+      bool roi_valid = true;
       // ROI深度图, D_ROW*D_COL
       for (int m = -row_used_num; m <= row_used_num; ++m) {
         for (int n = -col_used_num; n <= col_used_num; ++n) {
           neighbor_row = row + m;
           neighbor_col = col + n;
+          if (!IsValidGridIndex(neighbor_row, neighbor_col)) {
+            roi_valid = false;
+            break;
+          }
           ROI_rm.at<float>(row_used_num + m, col_used_num + n) =
               std::min(rm.at<float>(neighbor_row, neighbor_col), max_valid_range);
 
@@ -329,6 +356,12 @@ class FeatureAssociation {
           d_ROI_rm.at<float>(neighbor_row, neighbor_col) =
               ROI_rm.at<float>(neighbor_row, neighbor_col) - center_r;    
         }
+        if (!roi_valid)
+          break;
+      }
+      if (!roi_valid) {
+        ++skipped_roi_edge_num;
+        continue;
       }
 
       // 8邻域差值绝对值 最小值记作中点深度差
@@ -408,7 +441,7 @@ class FeatureAssociation {
         ++pseudo_noise_num;
         int row = segInfo.segmentedCloudRowInd[i];
         int col = segInfo.segmentedCloudColInd[i];
-        if (row < 0 || row >= N_SCAN || col < 0 || col >= Horizon_SCAN)
+        if (!IsValidGridIndex(row, col))
           continue;
         // 离群点在已有地图附近
         //  TODO:mapping内计算curvature部分移到这里
@@ -430,8 +463,7 @@ class FeatureAssociation {
             for (int n = -nf_p.radius; n <= nf_p.radius; ++n) {
               int roi_row = row + m;
               int roi_col = col + n;
-              if (roi_row < 0 || roi_row >= N_SCAN || roi_col < 0 ||
-                  roi_col >= Horizon_SCAN)
+              if (!IsValidGridIndex(roi_row, roi_col))
                 continue;
               int index = index_map(roi_row, roi_col);
               if (index == -1)
