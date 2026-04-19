@@ -1,8 +1,382 @@
 #include "voxelslam.hpp"
+#include "offline_bundle.hpp"
 #include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <pcl/io/pcd_io.h>
 #include "LOAM/lidar_odometry.h"
 
 using namespace std;
+namespace fs = std::filesystem;
+
+namespace
+{
+std::string ReadFileText(const fs::path &path)
+{
+  std::ifstream ifs(path);
+  if (!ifs.good())
+  {
+    return "";
+  }
+  std::stringstream buffer;
+  buffer << ifs.rdbuf();
+  return buffer.str();
+}
+
+void EnsureDirectory(const fs::path &path, const std::string &label)
+{
+  std::error_code create_ec;
+  if (fs::create_directories(path, create_ec))
+  {
+    return;
+  }
+
+  if (!create_ec)
+  {
+    std::error_code exists_ec;
+    if (fs::exists(path, exists_ec) && fs::is_directory(path, exists_ec))
+    {
+      return;
+    }
+
+    std::cout << "Failed to create " << label << ": \"" << path.string()
+              << "\", error: "
+              << (exists_ec ? exists_ec.message() : "path is not a directory")
+              << std::endl;
+    exit(1);
+  }
+
+  std::cout << "Failed to create " << label << ": \"" << path.string()
+            << "\", error: " << create_ec.message() << std::endl;
+  exit(1);
+}
+
+std::string FormatKeyframeId(int id)
+{
+  std::ostringstream oss;
+  oss << std::setw(6) << std::setfill('0') << id;
+  return oss.str();
+}
+
+std::vector<ImuMeasurement> ToImuMeasurements(const std::deque<RosImuPtr> &imus)
+{
+  std::vector<ImuMeasurement> measurements;
+  measurements.reserve(imus.size());
+  for (const RosImuPtr &imu : imus)
+  {
+    ImuMeasurement measurement;
+    measurement.t = ROS_TIMESTAMP_TO_SEC(imu->header.stamp);
+    measurement.gyr << imu->angular_velocity.x,
+        imu->angular_velocity.y,
+        imu->angular_velocity.z;
+    measurement.acc << imu->linear_acceleration.x,
+        imu->linear_acceleration.y,
+        imu->linear_acceleration.z;
+    measurements.push_back(measurement);
+  }
+  return measurements;
+}
+
+YAML::Node MatrixToYaml(const Eigen::Matrix3d &matrix)
+{
+  YAML::Node node(YAML::NodeType::Sequence);
+  for (int r = 0; r < 3; ++r)
+  {
+    for (int c = 0; c < 3; ++c)
+    {
+      node.push_back(matrix(r, c));
+    }
+  }
+  return node;
+}
+
+YAML::Node VectorToYaml(const Eigen::Vector3d &vector)
+{
+  YAML::Node node(YAML::NodeType::Sequence);
+  for (int i = 0; i < 3; ++i)
+  {
+    node.push_back(vector(i));
+  }
+  return node;
+}
+
+struct OfflineExportConfig
+{
+  bool enabled{false};
+  std::string export_root;
+  std::string bagname;
+  std::string cfg_path;
+  std::string save_path;
+  std::string odom_yaml_path;
+  std::string calibration_yaml_path;
+  double img_scale{1.0};
+  double down_size{0.0};
+  double voxel_size{0.0};
+  double imu_coef{0.0};
+  double imupre_scale_gravity{1.0};
+  bool img_enable{true};
+
+  double odom_cov_gyr{0.0};
+  double odom_cov_acc{0.0};
+  double odom_rdw_gyr{0.0};
+  double odom_rdw_acc{0.0};
+  double local_ba_cov_gyr{0.0};
+  double local_ba_cov_acc{0.0};
+  double local_ba_rdw_gyr{0.0};
+  double local_ba_rdw_acc{0.0};
+
+  Eigen::Matrix3d rot_lidar_to_imu{Eigen::Matrix3d::Identity()};
+  Eigen::Vector3d pos_lidar_in_imu{Eigen::Vector3d::Zero()};
+  Eigen::Matrix3d rot_lidar_to_cam{Eigen::Matrix3d::Identity()};
+  Eigen::Vector3d pos_lidar_in_cam{Eigen::Vector3d::Zero()};
+  Eigen::Matrix3d rot_cam_to_imu{Eigen::Matrix3d::Identity()};
+  Eigen::Vector3d pos_cam_in_imu{Eigen::Vector3d::Zero()};
+};
+
+class OfflineExportWriter
+{
+public:
+  explicit OfflineExportWriter(const OfflineExportConfig &config)
+      : enabled_(config.enabled), config_(config)
+  {
+    if (!enabled_)
+    {
+      return;
+    }
+
+    root_ = fs::path(config.export_root);
+    clouds_dir_ = root_ / "clouds";
+    images_dir_ = root_ / "images";
+    imu_dir_ = root_ / "imu";
+
+    EnsureDirectory(root_, "offline export directory");
+    EnsureDirectory(clouds_dir_, "offline cloud directory");
+    EnsureDirectory(images_dir_, "offline image directory");
+    EnsureDirectory(imu_dir_, "offline imu directory");
+
+    keyframes_.open(root_ / "keyframes.csv", std::ios::out);
+    if (!keyframes_.good())
+    {
+      std::cout << "Failed to open keyframes csv at " << (root_ / "keyframes.csv") << std::endl;
+      exit(1);
+    }
+    WriteOfflineKeyframeCsvHeader(keyframes_);
+    WriteManifest();
+  }
+
+  bool enabled() const
+  {
+    return enabled_;
+  }
+
+  void UpdateGravityScale(double gravity_scale)
+  {
+    if (!enabled_)
+    {
+      return;
+    }
+    config_.imupre_scale_gravity = gravity_scale;
+    WriteManifest();
+  }
+
+  void CaptureKeyframe(int session_id,
+                       const IMUST &state,
+                       double lidar_begin_time,
+                       double lidar_end_time,
+                       int img_match_status,
+                       double image_time,
+                       const pcl::PointCloud<PointType> &cloud,
+                       const cv::Mat &image,
+                       const std::vector<ImuMeasurement> &imu_measurements)
+  {
+    if (!enabled_)
+    {
+      return;
+    }
+
+    if (session_id != last_session_id_)
+    {
+      last_session_id_ = session_id;
+      session_has_previous_keyframe_ = false;
+    }
+
+    OfflineKeyframeRecord record;
+    record.kf_id = next_kf_id_++;
+    record.session_id = session_id;
+    record.state_time = state.t;
+    record.lidar_begin_time = lidar_begin_time;
+    record.lidar_end_time = lidar_end_time;
+    record.image_time = image_time;
+    record.img_match_status = img_match_status;
+    record.state = state;
+    record.imu_samples = imu_measurements;
+
+    const std::string stem = FormatKeyframeId(record.kf_id);
+    const fs::path cloud_path = clouds_dir_ / (stem + ".pcd");
+    pcl::PointCloud<PointType> cloud_to_save = cloud;
+    cloud_to_save.height = 1;
+    cloud_to_save.width = static_cast<uint32_t>(cloud_to_save.size());
+    pcl::io::savePCDFileBinary(cloud_path.string(), cloud_to_save);
+    record.cloud_path = fs::relative(cloud_path, root_).generic_string();
+
+    const fs::path imu_path = imu_dir_ / (stem + ".csv");
+    {
+      std::ofstream imu_ofs(imu_path, std::ios::out);
+      if (!imu_ofs.good())
+      {
+        std::cout << "Failed to open imu csv at " << imu_path << std::endl;
+        exit(1);
+      }
+      if (session_has_previous_keyframe_)
+      {
+        WriteImuCsv(imu_ofs, imu_measurements);
+      }
+      else
+      {
+        WriteImuCsv(imu_ofs, std::vector<ImuMeasurement>());
+      }
+    }
+    record.imu_path = fs::relative(imu_path, root_).generic_string();
+
+    if (img_match_status == 1 && !image.empty())
+    {
+      const fs::path image_path = images_dir_ / (stem + ".png");
+      cv::imwrite(image_path.string(), image);
+      record.image_path = fs::relative(image_path, root_).generic_string();
+    }
+
+    pending_.push_back(record);
+    session_has_previous_keyframe_ = true;
+  }
+
+  void FinalizeOldest(const IMUST &final_state)
+  {
+    if (!enabled_ || pending_.empty())
+    {
+      return;
+    }
+
+    OfflineKeyframeRecord record = pending_.front();
+    pending_.pop_front();
+    record.state = final_state;
+    record.state_time = final_state.t;
+    WriteOfflineKeyframeCsvRow(keyframes_, record);
+  }
+
+  void FinalizeAll(const std::vector<IMUST> &states)
+  {
+    if (!enabled_ || pending_.empty())
+    {
+      return;
+    }
+
+    const size_t count = std::min(states.size(), pending_.size());
+    for (size_t i = 0; i < count; ++i)
+    {
+      FinalizeOldest(states[i]);
+    }
+
+    while (!pending_.empty())
+    {
+      FinalizeOldest(pending_.front().state);
+    }
+  }
+
+  void DiscardPending()
+  {
+    if (!enabled_)
+    {
+      return;
+    }
+
+    while (!pending_.empty())
+    {
+      const OfflineKeyframeRecord &record = pending_.front();
+      RemoveRelativeFile(record.cloud_path);
+      RemoveRelativeFile(record.image_path);
+      RemoveRelativeFile(record.imu_path);
+      pending_.pop_front();
+    }
+    session_has_previous_keyframe_ = false;
+  }
+
+private:
+  void RemoveRelativeFile(const std::string &relative_path)
+  {
+    if (relative_path.empty())
+    {
+      return;
+    }
+    std::error_code ec;
+    fs::remove(root_ / relative_path, ec);
+  }
+
+  void WriteManifest()
+  {
+    YAML::Node manifest;
+    manifest["schema_version"] = 1;
+    manifest["bagname"] = config_.bagname;
+    manifest["cfg_path"] = config_.cfg_path;
+    manifest["save_path"] = config_.save_path;
+    manifest["generated_by"] = "voxelodom";
+    manifest["img_enable"] = config_.img_enable;
+    manifest["img_scale"] = config_.img_scale;
+    manifest["down_size"] = config_.down_size;
+    manifest["voxel_size"] = config_.voxel_size;
+    manifest["imu_coef"] = config_.imu_coef;
+    manifest["imupre_scale_gravity"] = config_.imupre_scale_gravity;
+
+    YAML::Node noise;
+    noise["odom_cov_gyr"] = config_.odom_cov_gyr;
+    noise["odom_cov_acc"] = config_.odom_cov_acc;
+    noise["odom_rdw_gyr"] = config_.odom_rdw_gyr;
+    noise["odom_rdw_acc"] = config_.odom_rdw_acc;
+    noise["local_ba_cov_gyr"] = config_.local_ba_cov_gyr;
+    noise["local_ba_cov_acc"] = config_.local_ba_cov_acc;
+    noise["local_ba_rdw_gyr"] = config_.local_ba_rdw_gyr;
+    noise["local_ba_rdw_acc"] = config_.local_ba_rdw_acc;
+    manifest["noise"] = noise;
+
+    YAML::Node extrinsics;
+    extrinsics["rot_lidar_to_imu"] = MatrixToYaml(config_.rot_lidar_to_imu);
+    extrinsics["pos_lidar_in_imu"] = VectorToYaml(config_.pos_lidar_in_imu);
+    extrinsics["rot_lidar_to_cam"] = MatrixToYaml(config_.rot_lidar_to_cam);
+    extrinsics["pos_lidar_in_cam"] = VectorToYaml(config_.pos_lidar_in_cam);
+    extrinsics["rot_cam_to_imu"] = MatrixToYaml(config_.rot_cam_to_imu);
+    extrinsics["pos_cam_in_imu"] = VectorToYaml(config_.pos_cam_in_imu);
+    manifest["extrinsics"] = extrinsics;
+
+    manifest["files"]["odom_yaml_path"] = config_.odom_yaml_path;
+    manifest["files"]["calibration_yaml_path"] = config_.calibration_yaml_path;
+    manifest["config_snapshot"]["odom"] = ReadFileText(config_.odom_yaml_path);
+    manifest["config_snapshot"]["calibration"] = ReadFileText(config_.calibration_yaml_path);
+
+    std::ofstream ofs(root_ / "manifest.yaml", std::ios::out);
+    if (!ofs.good())
+    {
+      std::cout << "Failed to open manifest file at " << (root_ / "manifest.yaml") << std::endl;
+      exit(1);
+    }
+    YAML::Emitter emitter;
+    emitter << manifest;
+    ofs << emitter.c_str();
+  }
+
+  bool enabled_{false};
+  OfflineExportConfig config_;
+  fs::path root_;
+  fs::path clouds_dir_;
+  fs::path images_dir_;
+  fs::path imu_dir_;
+  std::ofstream keyframes_;
+  int next_kf_id_{0};
+  int last_session_id_{-1};
+  bool session_has_previous_keyframe_{false};
+  std::deque<OfflineKeyframeRecord> pending_;
+};
+} // namespace
 
 class ResultOutput
 {
@@ -378,6 +752,7 @@ public:
   std::vector<OctoTree*> octos_release;
   int reset_flag = 0;
   int g_update = 0;
+  bool slam_initialized_{false};
   int thread_num = 5;
   int degrade_bound = 10;
   bool localBA_enable = true;
@@ -395,7 +770,11 @@ public:
   int localBA_max_iter_ = 3;
 
   std::vector<string> sessionNames;
+  int session_id_{0};
   string bagname, savepath;
+  std::string cfg_path_;
+  std::string cfg_odom_path_;
+  std::string cfg_calib_path_;
 
   pcl::PointCloud<PointType> cloud_intensity_save;
   pcl::PointCloud<PointRGBType> cloud_rgb_save;
@@ -431,14 +810,18 @@ public:
 
   bool boundary_point_remove_{false};
   std::shared_ptr<RsLidarOdometry> lidar_odometry_{nullptr};
+  bool offline_export_enable_{false};
+  std::string offline_export_dir_;
+  std::unique_ptr<OfflineExportWriter> offline_export_;
 
   VOXEL_SLAM(const std::string cfg_path)
   {
+    cfg_path_ = cfg_path;
+    cfg_odom_path_ = cfg_path + "/odom.yaml";
+    cfg_calib_path_ = cfg_path + "/calibration.yaml";
     LoadCalibration(cfg_path);
 
-    const std::string cfg_odom = cfg_path + "/odom.yaml";
-
-    YAML::Node odom_node = YAML::LoadFile(cfg_odom);
+    YAML::Node odom_node = YAML::LoadFile(cfg_odom_path_);
     YamlRead(odom_node["General"], "sync_mode", sync_mode);
     YamlRead(odom_node["General"], "img_enable", img_enable);
     YamlRead(odom_node["General"], "img_ds_ratio", img_ds_ratio);
@@ -450,40 +833,40 @@ public:
 
     {
       struct stat st = {0};
-      if(stat(savepath.c_str(), &st) == -1) 
+      if(stat(savepath.c_str(), &st) == -1)
       {
-        if(mkdir(savepath.c_str(), 0755) == -1) 
+        if(mkdir(savepath.c_str(), 0755) == -1)
         {
           printf("Failed to create directory: %s\n", strerror(errno));
           printf("The logs will be saved in %s.\n", savepath.c_str());
-          printf("So please clear or rename the existed folder.\n"); 
+          printf("So please clear or rename the existed folder.\n");
           exit(1);
         }
       }
     }
     {
-      
+
       struct stat st = {0};
-      if(stat(map_save_path_.c_str(), &st) == -1) 
+      if(stat(map_save_path_.c_str(), &st) == -1)
       {
-        if(mkdir(map_save_path_.c_str(), 0755) == -1) 
+        if(mkdir(map_save_path_.c_str(), 0755) == -1)
         {
           printf("Failed to create directory: %s\n", strerror(errno));
           printf("The map will be saved in %s.\n", map_save_path_.c_str());
-          printf("So please clear or rename the existed folder.\n"); 
+          printf("So please clear or rename the existed folder.\n");
           exit(1);
         }
       }
     }
     {
       struct stat st = {0};
-      if(stat(radius_save_path_.c_str(), &st) == -1) 
+      if(stat(radius_save_path_.c_str(), &st) == -1)
       {
-        if(mkdir(radius_save_path_.c_str(), 0755) == -1) 
+        if(mkdir(radius_save_path_.c_str(), 0755) == -1)
         {
           printf("Failed to create directory: %s\n", strerror(errno));
           printf("The radius will be saved in %s.\n", radius_save_path_.c_str());
-          printf("So please clear or rename the existed folder.\n"); 
+          printf("So please clear or rename the existed folder.\n");
           exit(1);
         }
       }
@@ -567,7 +950,11 @@ public:
     
     YamlRead(odom_node["General"], "pub_dense", pub_dense_);
     YamlRead(odom_node["General"], "save_map_duration", save_map_duration_);
+    YamlReadIfExists(odom_node["General"], "offline_export_enable", offline_export_enable_);
+    YamlReadIfExists(odom_node["General"], "offline_export_dir", offline_export_dir_);
     std::cout << "pub_dense_:" << pub_dense_ << ", save_map_duration_:" << save_map_duration_ << std::endl;
+    std::cout << "offline_export_enable_:" << offline_export_enable_
+      << ", offline_export_dir_:" << offline_export_dir_ << std::endl;
 
     YamlRead(odom_node["General"], "record_memory", record_memory_);
     YamlRead(odom_node["General"], "malloc_trim_duration", malloc_trim_duration_);
@@ -638,10 +1025,11 @@ public:
     YamlRead(odom_node["LocalBA"], "max_iteration", localBA_max_iter_);
     YamlRead(odom_node["LocalBA"], "win_size", win_size);
     YamlRead(odom_node["LocalBA"], "max_layer", max_layer);
-    YamlRead(odom_node["LocalBA"], "cov_gyr", cov_gyr);
-    YamlRead(odom_node["LocalBA"], "cov_acc", cov_acc);
-    YamlRead(odom_node["LocalBA"], "rdw_gyr", rand_walk_gyr);
-    YamlRead(odom_node["LocalBA"], "rdw_acc", rand_walk_acc);
+    double local_cov_gyr, local_cov_acc, local_rand_walk_gyr, local_rand_walk_acc;
+    YamlRead(odom_node["LocalBA"], "cov_gyr", local_cov_gyr);
+    YamlRead(odom_node["LocalBA"], "cov_acc", local_cov_acc);
+    YamlRead(odom_node["LocalBA"], "rdw_gyr", local_rand_walk_gyr);
+    YamlRead(odom_node["LocalBA"], "rdw_acc", local_rand_walk_acc);
     YamlRead(odom_node["LocalBA"], "min_ba_point", min_ba_point);
     YamlRead(odom_node["LocalBA"], "plane_eigen_value_thre", plane_eigen_value_thre);
     YamlRead(odom_node["LocalBA"], "imu_coef", imu_coef);
@@ -667,11 +1055,48 @@ public:
     for(double &iter: plane_eigen_value_thre) iter = 1.0 / iter;
 
     noiseMeas.setZero(); noiseWalk.setZero();
-    noiseMeas.diagonal() << cov_gyr, cov_gyr, cov_gyr, 
-                            cov_acc, cov_acc, cov_acc;
+    noiseMeas.diagonal() << local_cov_gyr, local_cov_gyr, local_cov_gyr,
+                            local_cov_acc, local_cov_acc, local_cov_acc;
     noiseWalk.diagonal() << 
-    rand_walk_gyr, rand_walk_gyr, rand_walk_gyr, 
-    rand_walk_acc, rand_walk_acc, rand_walk_acc;
+    local_rand_walk_gyr, local_rand_walk_gyr, local_rand_walk_gyr,
+    local_rand_walk_acc, local_rand_walk_acc, local_rand_walk_acc;
+
+    if (offline_export_enable_)
+    {
+      if (offline_export_dir_.empty())
+      {
+        offline_export_dir_ = (fs::path(savepath) / bagname / "offline_export").string();
+      }
+      OfflineExportConfig export_config;
+      export_config.enabled = true;
+      export_config.export_root = offline_export_dir_;
+      export_config.bagname = bagname;
+      export_config.cfg_path = cfg_path_;
+      export_config.save_path = savepath;
+      export_config.odom_yaml_path = cfg_odom_path_;
+      export_config.calibration_yaml_path = cfg_calib_path_;
+      export_config.img_scale = img_scale;
+      export_config.down_size = down_size;
+      export_config.voxel_size = voxel_size;
+      export_config.imu_coef = imu_coef;
+      export_config.imupre_scale_gravity = imupre_scale_gravity;
+      export_config.img_enable = img_enable;
+      export_config.odom_cov_gyr = cov_gyr;
+      export_config.odom_cov_acc = cov_acc;
+      export_config.odom_rdw_gyr = rand_walk_gyr;
+      export_config.odom_rdw_acc = rand_walk_acc;
+      export_config.local_ba_cov_gyr = local_cov_gyr;
+      export_config.local_ba_cov_acc = local_cov_acc;
+      export_config.local_ba_rdw_gyr = local_rand_walk_gyr;
+      export_config.local_ba_rdw_acc = local_rand_walk_acc;
+      export_config.rot_lidar_to_imu = odom_ekf.Lid_rot_to_IMU;
+      export_config.pos_lidar_in_imu = odom_ekf.Lid_offset_to_IMU;
+      export_config.rot_lidar_to_cam = rot_lidar_to_cam_;
+      export_config.pos_lidar_in_cam = pos_lidar_in_cam_;
+      export_config.rot_cam_to_imu = odom_ekf.rot_cam_to_imu_;
+      export_config.pos_cam_in_imu = odom_ekf.pos_cam_in_imu_;
+      offline_export_ = std::make_unique<OfflineExportWriter>(export_config);
+    }
 
     sws.resize(thread_num);
     cout << "bagname: " << bagname << endl;
@@ -1298,6 +1723,59 @@ public:
     auto tt2 = std::chrono::high_resolution_clock::now();
   }
 
+  void CaptureOfflineKeyframe(const IMUST &state,
+                              const pcl::PointCloud<PointType> &cloud,
+                              const std::deque<RosImuPtr> &imus)
+  {
+    if (!offline_export_ || !offline_export_->enabled())
+    {
+      return;
+    }
+
+    const double lidar_end_time = cloud.empty() ? odom_ekf.pcl_end_time : (odom_ekf.pcl_beg_time + cloud.back().curvature);
+    const double image_time = (odom_ekf.img_match_status == 1) ? odom_ekf.img_match_time : -1.0;
+    offline_export_->CaptureKeyframe(session_id_,
+                                     state,
+                                     odom_ekf.pcl_beg_time,
+                                     lidar_end_time,
+                                     odom_ekf.img_match_status,
+                                     image_time,
+                                     cloud,
+                                     odom_ekf.img_match,
+                                     ToImuMeasurements(imus));
+  }
+
+  void FinalizePendingOfflineKeyframes(int count)
+  {
+    if (!offline_export_ || !offline_export_->enabled())
+    {
+      return;
+    }
+
+    const int finalizable = std::min(count, static_cast<int>(x_buf.size()));
+    for (int i = 0; i < finalizable; ++i)
+    {
+      offline_export_->FinalizeOldest(x_buf[i]);
+    }
+  }
+
+  void FlushOfflineExport()
+  {
+    if (!offline_export_ || !offline_export_->enabled())
+    {
+      return;
+    }
+
+    if (slam_initialized_)
+    {
+      offline_export_->FinalizeAll(x_buf);
+    }
+    else
+    {
+      offline_export_->DiscardPending();
+    }
+  }
+
   int initialization(deque<RosImuPtr> &imus, Eigen::MatrixXd &hess, LidarFactor &voxhess, PLV(3) &pwld, pcl::PointCloud<PointType>::Ptr pcl_curr)
   {
     static std::vector<pcl::PointCloud<PointType>::Ptr> pl_origs;
@@ -1308,7 +1786,14 @@ public:
     if(odom_ekf.process(x_curr, *pcl_curr, imus) == 0)
       return 0;
     if(win_count == 0)
+    {
       imupre_scale_gravity = odom_ekf.scale_gravity;
+      if (offline_export_)
+      {
+        offline_export_->UpdateGravityScale(imupre_scale_gravity);
+      }
+    }
+    pcl::PointCloud<PointType> pcl_export = *pcl_curr;
 
     PVecPtr pptr(new PVec);
     double downkd = down_size >= 0.5 ? down_size : 0.5;
@@ -1331,6 +1816,7 @@ public:
     win_count++;
     x_buf.push_back(x_curr);
     pvec_buf.push_back(pptr);
+    CaptureOfflineKeyframe(x_curr, pcl_export, imus);
     ResultOutput::instance().pub_localtraj(pwld, 0, x_curr, sessionNames.size()-1, pcl_path, pptr);
 
     if(win_count > 1)
@@ -1361,6 +1847,7 @@ public:
       {
         return -1;
       }
+      slam_initialized_ = true;
       return 1;
     }
     return 0;
@@ -1368,6 +1855,13 @@ public:
 
   void system_reset(deque<RosImuPtr> &imus)
   {
+    if (offline_export_)
+    {
+      offline_export_->DiscardPending();
+    }
+    slam_initialized_ = false;
+    ++session_id_;
+
     for(auto iter=surf_map.begin(); iter!=surf_map.end(); iter++)
     {
       iter->second->tras_ptr(octos_release);
@@ -2052,6 +2546,7 @@ public:
         win_count++;
         x_buf.push_back(x_curr);
         pvec_buf.push_back(pptr);
+        CaptureOfflineKeyframe(x_curr, *pcl_curr, imus);
         if(win_count > 1)
         {
           imu_pre_buf.push_back(new IMU_PRE(x_buf[win_count-2].bg, x_buf[win_count-2].ba));
@@ -2244,6 +2739,8 @@ public:
           mBuf.unlock();
         }
 
+        FinalizePendingOfflineKeyframes(mgsize);
+
         for(int i=mgsize; i<win_count; i++)
         {
           x_buf[i-mgsize] = x_buf[i];
@@ -2349,6 +2846,8 @@ public:
       }
       
     }
+
+    FlushOfflineExport();
 
     std::vector<OctoTree *> octos;
     for(auto iter=surf_map.begin(); iter!=surf_map.end(); iter++)
