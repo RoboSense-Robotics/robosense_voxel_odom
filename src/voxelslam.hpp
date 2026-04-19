@@ -46,6 +46,17 @@ inline bool YamlRead(const YAML::Node& yaml, const std::string& key, T& out_val)
   }
 }
 
+template <typename T>
+inline bool YamlReadIfExists(const YAML::Node& yaml, const std::string& key, T& out_val)
+{
+  if (!yaml.IsDefined() || !yaml[key] || yaml[key].Type() == YAML::NodeType::Null)
+  {
+    return false;
+  }
+  out_val = yaml[key].as<T>();
+  return true;
+}
+
 inline bool YamlNodeKeyExist(const YAML::Node& yaml, const std::string& key)
 {
   return yaml[key].IsDefined();

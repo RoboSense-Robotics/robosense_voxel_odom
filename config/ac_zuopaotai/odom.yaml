@@ -52,6 +52,8 @@ General:
 
   pub_dense: true
   save_map_duration: 30000 # [s] save a map pcd every x[s], <0 means not save map, ==0 means save map pcd every frame
+  offline_export_enable: false
+  offline_export_dir: "" # empty means save_path/bagname/offline_export
 
   init_mode: "static" # "static", "dynamic"
   gravity_align_en: true # only valid when init_mode is "static"
